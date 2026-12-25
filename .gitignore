@@ -1,0 +1,74 @@
+# --- Secrets / local environment -------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- Python ------------------------------------------------------------------
+.venv/
+backend/.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# --- Node ---------------------------------------------------------------------
+node_modules/
+
+# --- Databases, uploaded datasets and generated data ---------------------------
+# DuckDB database, .wal files and any uploaded CSV copies must never be pushed.
+backend/data/
+*.duckdb
+*.duckdb.wal
+*.db.bak
+*.bak
+
+# Defense in depth: real Olist dataset files (and any accidental in-repo copy,
+# e.g. an archive/ folder) are never committed. Synthetic demo CSVs under
+# backend/data/ are regenerated at runtime and excluded by backend/data/ above.
+archive/
+olist_orders_dataset.csv
+olist_order_items_dataset.csv
+olist_order_payments_dataset.csv
+olist_customers_dataset.csv
+olist_products_dataset.csv
+olist_sellers_dataset.csv
+olist_geolocation_dataset.csv
+olist_order_reviews_dataset.csv
+product_category_name_translation.csv
+
+# --- Real-data investigation scratch area -------------------------------------
+# Only the reusable QA/investigation scripts are tracked. The DuckDB test
+# databases, preserved upload copies of the real dataset and generated output
+# files (audit JSONs, run logs) stay local.
+scratch/*
+!scratch/*.py
+!scratch/*.mjs
+
+# --- Browser QA artifacts -------------------------------------------------------
+# Screenshots, smoke-verdict dumps, auto-generated fixtures and archives are
+# local test artifacts; the reusable QA scripts themselves are tracked.
+screenshots/*.png
+screenshots/*.json
+screenshots/*.csv
+screenshots/*.zip
+screenshots/real-olist-test/
+
+# --- Build output ---------------------------------------------------------------
+.vercel/
+dist/
+.vite/
+
+# --- Logs and temporary files ---------------------------------------------------
+*.log
+*.tmp
+*.temp
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# --- OS-generated files ----------------------------------------------------------
+Thumbs.db
+Thumbs.db.cache
+Desktop.ini
+.DS_Store
+$RECYCLE.BIN/

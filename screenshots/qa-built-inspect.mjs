@@ -1,0 +1,16 @@
+﻿import { chromium } from "playwright";
+const browser = await chromium.launch({ headless: true, executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe" });
+const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+const logs = [];
+page.on("console", (m) => { if (m.type() === "error") logs.push("console: " + m.text()); });
+page.on("pageerror", (e) => logs.push("pageerror: " + e.message));
+const failed = [];
+page.on("response", (r) => { if (r.status() >= 400) failed.push(r.status() + " " + r.url()); });
+await page.goto("http://127.0.0.1:8081/", { waitUntil: "networkidle" });
+await page.waitForTimeout(1500);
+console.log("TITLE", await page.title());
+console.log("TEXT", JSON.stringify((await page.locator("body").innerText()).slice(0, 700)));
+console.log("LOGS", JSON.stringify(logs));
+console.log("FAILED", JSON.stringify(failed));
+await page.screenshot({ path: "screenshots/qa-built-nobackend.png", fullPage: true });
+await browser.close();
