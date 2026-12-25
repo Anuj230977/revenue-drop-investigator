@@ -8,6 +8,7 @@ otherwise the answer is rejected and the rule-based note is shown instead.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -174,7 +175,7 @@ _DECREASE = re.compile(
 )
 
 
-def _fact_amounts(comp: dict[str, Any]) -> list[float]:
+def _fact_amounts(comp: dict[str, Any], analysis: dict[str, Any] | None = None) -> list[float]:
     values: list[float] = []
     for key in (
         "baseline_gmv",
@@ -194,31 +195,70 @@ def _fact_amounts(comp: dict[str, Any]) -> list[float]:
         "payment_total_on_included_orders",
     ):
         value = comp.get(key)
-        if isinstance(value, (int, float)):
-            values.append(abs(float(value)))
+        if isinstance(value, bool):
+            continue
+        if not isinstance(value, (int, float)):
+            continue
+        if key == "payment_total_on_included_orders" and not comp.get(
+            "payments_available", False
+        ):
+            continue
+        value_float = float(value)
+        if math.isnan(value_float) or math.isinf(value_float):
+            continue
+        values.append(abs(value_float))
     for bucket in ("categories", "regions"):
         for row in comp.get(bucket, []):
             for key in ("baseline", "current", "delta"):
                 value = row.get(key)
-                if isinstance(value, (int, float)):
-                    values.append(abs(float(value)))
+                if isinstance(value, bool):
+                    continue
+                if not isinstance(value, (int, float)):
+                    continue
+                value_float = float(value)
+                if math.isnan(value_float) or math.isinf(value_float):
+                    continue
+                values.append(abs(value_float))
+    # Add monthly trend values for complete months only — matches Groq payload
+    if analysis:
+        for month in analysis.get("months", []):
+            if not month.get("complete"):
+                continue
+            for key in ("gmv", "orders", "aov"):
+                value = month.get(key)
+                if isinstance(value, bool):
+                    continue
+                if not isinstance(value, (int, float)):
+                    continue
+                value_float = float(value)
+                if math.isnan(value_float) or math.isinf(value_float):
+                    continue
+                values.append(abs(value_float))
     return values
 
 
 def _fact_percentages(comp: dict[str, Any], analysis: dict[str, Any] | None = None) -> list[float]:
     values: list[float] = []
     if comp.get("delta_pct") is not None:
-        values.append(abs(float(comp["delta_pct"]) * 100))
+        value = comp.get("delta_pct")
+        if isinstance(value, bool):
+            pass
+        elif isinstance(value, (int, float)):
+            value_float = float(value) * 100
+            if not (math.isnan(value_float) or math.isinf(value_float)):
+                values.append(abs(value_float))
     for bucket in ("categories", "regions"):
         for row in comp.get(bucket, []):
             share = row.get("share_of_delta")
+            if isinstance(share, bool):
+                continue
             if share is not None:
-                values.append(abs(float(share) * 100))
-    if analysis:
-        for month in analysis.get("months", []):
-            growth = month.get("growth_pct")
-            if growth is not None:
-                values.append(abs(float(growth) * 100))
+                value = float(share) * 100
+                if not (math.isnan(value) or math.isinf(value)):
+                    values.append(abs(value))
+    # NOTE: growth_pct from analysis months is intentionally NOT included.
+    # The Groq payload only sends {month, gmv, orders, aov} for complete months
+    # — growth_pct is not part of the payload, so it must not authorize claims.
     return values
 
 
@@ -241,7 +281,7 @@ def _close(
 def numeric_claims_supported(text: str, analysis: dict[str, Any]) -> list[str]:
     """Return claim strings whose amounts or percentages are not in the fact table."""
     comp = analysis.get("comparison") or {}
-    amounts = _fact_amounts(comp)
+    amounts = _fact_amounts(comp, analysis)
     percentages = _fact_percentages(comp, analysis)
     bad: list[str] = []
     seen: set[str] = set()

@@ -9,21 +9,25 @@ from __future__ import annotations
 import csv
 import math
 import os
+import re
 from pathlib import Path
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.app.analytics import analyze, category_analysis, region_analysis
+from backend.app.analytics import _comparison, analyze, category_analysis, region_analysis
 from backend.app.db import connect
 from backend.app.explain import (
+    _fact_amounts,
+    _fact_percentages,
     direction_claims_supported,
     label_claims_supported,
     numeric_claims_supported,
     rule_based,
     validate_answer,
 )
+from backend.app.groq_client import _aggregate_facts, explain_with_groq
 from backend.app.importer import ImportValidationError, classify, ingest_files, quality
 from backend.app.main import app
 from backend.app.synthetic import APRIL_GMV, APRIL_N, MAY_GMV, MAY_N, write_synthetic
@@ -303,6 +307,68 @@ def test_cancelled_orders_are_excluded_by_default(tmp_path: Path):
     assert delivered["comparison"]["baseline_gmv"] > cancelled["comparison"]["baseline_gmv"] > 0
 
 
+def test_filter_options_statuses_match_distinct_order_statuses(tmp_path: Path):
+    """filter_options.statuses exactly matches distinct normalized statuses in the data."""
+    result = _load(tmp_path)
+    out = analyze(result["import_id"], "2025-04", "2025-05", ["delivered"], "all", "all")
+    # Recompute expected distinct statuses independently from the loaded frame.
+    from backend.app.db import connect
+
+    con = connect()
+    rows = con.execute(
+        "SELECT DISTINCT LOWER(TRIM(status)) FROM orders WHERE import_id = ?",
+        [result["import_id"]],
+    ).fetchall()
+    expected = sorted({r[0] for r in rows if r[0]})
+    assert out["filter_options"]["statuses"] == expected
+
+
+def test_non_default_status_filters_all_analytics(tmp_path: Path):
+    """Selecting canceled status filters GMV, orders, AOV, monthly trends,
+    decomposition, category and state contributions consistently."""
+    result = _load(tmp_path)
+    delivered = analyze(result["import_id"], "2025-04", "2025-05", ["delivered"], "all", "all")
+    cancelled = analyze(result["import_id"], "2025-04", "2025-05", ["canceled"], "all", "all")
+
+    d_comp = delivered["comparison"]
+    c_comp = cancelled["comparison"]
+
+    # GMV filtered by status.
+    assert c_comp["current_gmv"] <= d_comp["current_gmv"]
+    assert c_comp["baseline_gmv"] <= d_comp["baseline_gmv"]
+
+    # Orders filtered by status.
+    assert c_comp["current_orders"] <= d_comp["current_orders"]
+    assert c_comp["baseline_orders"] <= d_comp["baseline_orders"]
+
+    # AOV computed on filtered data.
+    assert isinstance(c_comp["current_aov"], (int, float))
+    assert isinstance(d_comp["current_aov"], (int, float))
+
+    # Monthly trends filtered by status: same months, possibly lower GMV.
+    assert len(cancelled["months"]) <= len(delivered["months"])
+    for m in cancelled["months"]:
+        match = next((x for x in delivered["months"] if x["month"] == m["month"]), None)
+        if match:
+            assert m["gmv"] <= match["gmv"]
+
+    # Decomposition filtered by status.
+    assert abs((c_comp["volume_effect"] + c_comp["ticket_effect"]) - c_comp["delta_gmv"]) <= 0.05
+    assert abs((d_comp["volume_effect"] + d_comp["ticket_effect"]) - d_comp["delta_gmv"]) <= 0.05
+
+    # Category contributions filtered by status: deltas still sum to dGMV.
+    c_cat_delta = sum(r["delta"] for r in c_comp["categories"])
+    d_cat_delta = sum(r["delta"] for r in d_comp["categories"])
+    assert abs(c_cat_delta - c_comp["delta_gmv"]) <= 0.05
+    assert abs(d_cat_delta - d_comp["delta_gmv"]) <= 0.05
+
+    # State contributions filtered by status: deltas still sum to dGMV.
+    c_reg_delta = sum(r["delta"] for r in c_comp["regions"])
+    d_reg_delta = sum(r["delta"] for r in d_comp["regions"])
+    assert abs(c_reg_delta - c_comp["delta_gmv"]) <= 0.05
+    assert abs(d_reg_delta - d_comp["delta_gmv"]) <= 0.05
+
+
 def test_incomplete_month_is_never_compared(tmp_path: Path):
     result = _load(tmp_path)
     out = analyze(result["import_id"], "2025-04", "2025-06", ["delivered"])
@@ -472,7 +538,7 @@ def test_api_flow():
 
     explain = client.post(
         "/api/explain",
-        json={"question": "Which product categories contributed most?", "baseline_month": "2025-04", "current_month": "2025-05"},
+        json={"question": "rule: Which product categories contributed most?", "baseline_month": "2025-04", "current_month": "2025-05"},
     )
     assert explain.status_code == 200, explain.text
     assert explain.json()["mode"] == "rule-based"
@@ -614,6 +680,110 @@ def test_gemini_failure_falls_back(tmp_path, monkeypatch):
     assert "failed" in answer["note"]
 
 
+def test_groq_status_configured_when_key_set(tmp_path, monkeypatch):
+    """Groq status endpoint reports configured=True when GROQ_API_KEY is set."""
+    result = _load(tmp_path)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key-123")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.1-8b-instant")
+    from backend.app import main
+    import importlib
+
+    importlib.reload(main)
+    client = TestClient(main.app)
+    response = client.get("/api/groq/status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["configured"] is True
+    assert body["model"] == "llama-3.1-8b-instant"
+    assert "GROQ_API_KEY" not in str(body)
+    assert "key" not in str(body).lower()
+
+
+def test_groq_status_not_configured_when_key_missing(tmp_path, monkeypatch):
+    """Groq status endpoint reports configured=False when GROQ_API_KEY is unset."""
+    result = _load(tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    from backend.app import main
+    import importlib
+
+    importlib.reload(main)
+    client = TestClient(main.app)
+    response = client.get("/api/groq/status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["configured"] is False
+    assert body["model"] is None
+
+
+def test_groq_failure_returns_explicit_error_not_rule_based(tmp_path, monkeypatch):
+    """A Groq failure returns an error result; rule_based is never called as fallback."""
+    result = _load(tmp_path)
+    out = analyze(result["import_id"], "2025-04", "2025-05", ["delivered"])
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    from backend.app import groq_client
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("rate limit exceeded")
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            boom()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", out)
+    assert answer["mode"] == "error"
+    assert answer["answer"] is None
+    assert answer["error"] is not None
+    assert "rate limit" in answer["error"].lower() or "Groq request failed" in answer["error"]
+
+
+def test_groq_empty_response_returns_error(tmp_path, monkeypatch):
+    """An empty Groq response returns an explicit error, not rule-based output."""
+    result = _load(tmp_path)
+    out = analyze(result["import_id"], "2025-04", "2025-05", ["delivered"])
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    from backend.app import groq_client
+
+    class FakeMessage:
+        content = ""
+
+    class FakeChoice:
+        message = FakeMessage()
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            class FakeResp:
+                choices = [FakeChoice()]
+
+            return FakeResp()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", out)
+    assert answer["mode"] == "error"
+    assert answer["answer"] is None
+    assert answer["error"] is not None
+    assert "empty" in answer["error"].lower()
+
+
 def test_export_endpoints_return_real_content():
     client = TestClient(app)
     assert client.post("/api/demo/load").status_code == 200
@@ -634,3 +804,285 @@ def test_export_endpoints_return_real_content():
     assert analysis_csv.splitlines()[0] == "slice,key,baseline_gmv,current_gmv,delta_gmv,share_of_delta"
     assert "category,electronics" in analysis_csv
     assert "state,SP" in analysis_csv
+
+
+def test_groq_payload_includes_selected_filters():
+    """Selected status/category/state filters appear in Groq payload."""
+    analysis = {
+        "filters": {"statuses": ["canceled"], "category": "electronics", "state": "SP"},
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+        },
+    }
+    payload = _aggregate_facts("Why did revenue drop?", analysis)
+    assert payload["active_filters"]["statuses"] == ["canceled"]
+    assert payload["active_filters"]["category"] == "electronics"
+    assert payload["active_filters"]["state"] == "SP"
+
+
+def test_groq_payment_total_none_when_unavailable():
+    """payment_total_on_included_orders is None when payments unavailable."""
+    analysis = {
+        "comparison": {
+            "payments_available": False,
+            "payment_total_on_included_orders": None,
+        },
+    }
+    payload = _aggregate_facts("Why did revenue drop?", analysis)
+    assert payload["payments_available"] is False
+    assert payload["payment_total_on_included_orders"] is None
+
+
+def test_validate_answer_rejects_payment_total_when_unavailable():
+    """Payment total cannot be accepted as a valid claim when unavailable."""
+    analysis = {
+        "comparison": {
+            "payments_available": False,
+            "payment_total_on_included_orders": None,
+        },
+    }
+    bad = validate_answer("Payments totaled $5000.00.", analysis)
+    assert "$5000.00" in bad or "5000.00" in bad
+
+
+def test_fact_amounts_excludes_booleans_nan_infinity():
+    """_fact_amounts excludes booleans, NaN, and infinity."""
+    comp = {
+        "baseline_gmv": 100.0,
+        "test_bool": True,
+        "test_nan": float("nan"),
+        "test_inf": float("inf"),
+    }
+    amounts = _fact_amounts(comp, {})
+    assert True not in amounts
+    assert False not in amounts
+    assert not any(math.isnan(a) for a in amounts)
+    assert not any(math.isinf(a) for a in amounts)
+
+
+def test_fact_percentages_excludes_booleans_nan_infinity():
+    """_fact_percentages excludes booleans, NaN, and infinity."""
+    comp = {"delta_pct": True}
+    percentages = _fact_percentages(comp, {})
+    assert True not in percentages
+    assert False not in percentages
+    assert not any(math.isnan(p) for p in percentages)
+    assert not any(math.isinf(p) for p in percentages)
+
+
+def test_groq_payload_includes_new_fields():
+    """Groq payload includes newly added analytics fields."""
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "baseline_incomplete": False,
+            "current_incomplete": False,
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+            "delta_gmv": -20.0,
+            "delta_pct": -0.2,
+            "baseline_orders": 10,
+            "current_orders": 8,
+            "delta_orders": -2,
+            "baseline_aov": 10.0,
+            "current_aov": 10.0,
+            "delta_aov": 0.0,
+            "baseline_shipping": 5.0,
+            "current_shipping": 4.0,
+            "delta_shipping": -1.0,
+            "volume_effect": -15.0,
+            "ticket_effect": -5.0,
+            "reconciles": True,
+            "payments_available": True,
+            "payment_total_on_included_orders": 90.0,
+            "categories": [
+                {"key": "electronics", "baseline": 60.0, "current": 40.0, "delta": -20.0, "share_of_delta": 1.0}
+            ],
+            "regions": [
+                {"key": "SP", "baseline": 50.0, "current": 30.0, "delta": -20.0, "share_of_delta": 1.0}
+            ],
+        },
+        "filters": {"statuses": ["delivered"], "category": "all", "state": "all"},
+        "months": [
+            {"month": "2025-04", "gmv": 100.0, "orders": 10, "aov": 10.0, "complete": True},
+            {"month": "2025-05", "gmv": 80.0, "orders": 8, "aov": 10.0, "complete": True},
+        ],
+        "complete_months": ["2025-04", "2025-05"],
+    }
+    payload = _aggregate_facts("Why did revenue drop?", analysis)
+    assert "baseline_incomplete" in payload
+    assert "current_incomplete" in payload
+    assert "delta_orders" in payload
+    assert "delta_aov" in payload
+    assert "baseline_shipping" in payload
+    assert "current_shipping" in payload
+    assert "delta_shipping" in payload
+    assert "reconciles" in payload
+    assert "payments_available" in payload
+    assert "baseline_gmv" in payload["category_contributions"][0]
+    assert "current_gmv" in payload["category_contributions"][0]
+    assert "baseline_gmv" in payload["state_contributions"][0]
+    assert "current_gmv" in payload["state_contributions"][0]
+    assert "statuses" in payload["active_filters"]
+    assert "category" in payload["active_filters"]
+    assert "state" in payload["active_filters"]
+
+
+def test_groq_payload_no_customer_level_data():
+    """Groq payload contains no customer-level data, IDs, or raw rows."""
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+            "delta_gmv": -20.0,
+            "delta_pct": -0.2,
+            "baseline_orders": 10,
+            "current_orders": 8,
+            "baseline_aov": 10.0,
+            "current_aov": 10.0,
+            "categories": [{"key": "electronics", "baseline": 60.0, "current": 40.0, "delta": -20.0, "share_of_delta": 1.0}],
+            "regions": [{"key": "SP", "baseline": 50.0, "current": 30.0, "delta": -20.0, "share_of_delta": 1.0}],
+        },
+    }
+    payload = _aggregate_facts("Why did revenue drop?", analysis)
+    payload_str = str(payload)
+    assert not re.search(r"ORD-\d+", payload_str)
+    assert not re.search(r"CUST-\d+", payload_str)
+    assert not re.search(r"customer_id", payload_str, re.IGNORECASE)
+    assert not re.search(r"order_id", payload_str, re.IGNORECASE)
+
+
+def test_groq_monthly_trend_complete_months_only():
+    """Monthly trend payload includes only complete months."""
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+        },
+        "months": [
+            {"month": "2025-04", "gmv": 100.0, "orders": 10, "aov": 10.0, "complete": True},
+            {"month": "2025-05", "gmv": 80.0, "orders": 8, "aov": 10.0, "complete": True},
+            {"month": "2025-06", "gmv": 30.0, "orders": 3, "aov": 10.0, "complete": False},
+        ],
+        "complete_months": ["2025-04", "2025-05"],
+    }
+    payload = _aggregate_facts("Why did revenue drop?", analysis)
+    payload_months = {m["month"] for m in payload["months"]}
+    assert payload_months.issubset(set(payload["complete_months"]))
+
+
+def test_validate_answer_recognizes_shipping_and_delta_orders():
+    """Shipping and delta_orders values are recognized by validator."""
+    analysis = {
+        "comparison": {
+            "baseline_shipping": 5.0,
+            "current_shipping": 4.0,
+            "delta_orders": -2,
+        },
+    }
+    # Shipping values should be accepted
+    bad = validate_answer("Baseline shipping was $5.00.", analysis)
+    assert not any("5.00" in str(b) for b in bad), f"Baseline shipping $5.00 should be accepted"
+    bad = validate_answer("Current shipping was $4.00.", analysis)
+    assert not any("4.00" in str(b) for b in bad), f"Current shipping $4.00 should be accepted"
+    # delta_orders should be accepted
+    bad = validate_answer("Orders changed by -2.", analysis)
+    assert not any("-2" in str(b) for b in bad), f"delta_orders -2 should be accepted"
+
+
+def test_validate_answer_rejects_derived_calculation():
+    """Validator rejects unsupported derived calculations."""
+    analysis = {
+        "comparison": {
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+        },
+    }
+    bad = validate_answer("The derived multiplier was 3.14.", analysis)
+    assert "3.14" in bad
+    bad = validate_answer("Revenue changed by 99.9%.", analysis)
+    assert "99.9%" in bad
+
+
+def test_groq_explicit_error_no_silent_fallback(monkeypatch):
+    """Groq failure returns explicit error, never silent rule-based fallback."""
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+        },
+    }
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    from backend.app import groq_client
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("service unavailable")
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            boom()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "error"
+    assert answer["answer"] is None
+    assert answer["error"] is not None
+
+
+def test_comparison_payment_total_none_when_no_payments():
+    """_comparison() returns None for payment_total_on_included_orders when no payments."""
+    import pandas as pd
+
+    fact = pd.DataFrame(
+        {
+            "order_id": ["o1", "o2"],
+            "price": [100.0, 200.0],
+            "freight": [10.0, 20.0],
+            "month": ["2025-04", "2025-05"],
+            "customer_id": ["c1", "c2"],
+        }
+    )
+    payments = pd.DataFrame(columns=["order_id", "payment_value"])
+
+    min_ts = pd.Timestamp("2025-04-01")
+    max_ts = pd.Timestamp("2025-05-31")
+
+    out = _comparison(fact, "2025-04", "2025-05", payments, min_ts, max_ts)
+    assert out["payments_available"] is False
+    assert out["payment_total_on_included_orders"] is None
+
+
+def test_validate_answer_rejects_incomplete_month_value():
+    """Validator rejects a value present only in an incomplete month."""
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+        },
+        "months": [
+            {"month": "2025-04", "gmv": 100.0, "orders": 10, "aov": 10.0, "complete": True},
+            {"month": "2025-05", "gmv": 80.0, "orders": 8, "aov": 10.0, "complete": True},
+            {"month": "2025-06", "gmv": 7777.77, "orders": 3, "aov": 2592.59, "complete": False},
+        ],
+        "complete_months": ["2025-04", "2025-05"],
+    }
+    # 7777.77 appears only in the incomplete month 2025-06, not in any complete-month
+    # fact. The validator must reject it.
+    bad = validate_answer("June GMV was 7777.77.", analysis)
+    assert "7777.77" in bad or "7777" in bad

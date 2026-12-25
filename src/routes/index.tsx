@@ -16,6 +16,7 @@ import {
   activateImport,
   askAnalyst,
   ensureDemo,
+  fetchGroqStatus,
   loadDemo,
   loadImports,
   loadQuality,
@@ -72,7 +73,9 @@ export function Home() {
   const [answer, setAnswer] = useState<ExplainResult | null>(null);
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [groqConfigured, setGroqConfigured] = useState<boolean | null>(null);
   const requestSeq = useRef(0);
+  const bootSeq = useRef(0);
   // True only after the user explicitly picks a month. Filter changes while
   // months are on auto must send null months so the backend picks the last two
   // complete months for the new filter instead of reusing stale months.
@@ -144,15 +147,26 @@ export function Home() {
   async function reloadDataset() {
     setBooting(true);
     setError(null);
+    const bSeq = ++bootSeq.current;
     try {
       await ensureDemo();
       resetFilters();
       await refresh({ baseline: null, current: null, category: "all", state: "all", status: "delivered" });
+      if (bSeq !== bootSeq.current) return;
+      try {
+        const groqStatus = await fetchGroqStatus();
+        if (bSeq !== bootSeq.current) return;
+        setGroqConfigured(groqStatus.configured);
+      } catch {
+        // Groq status is informational; default to not configured on failure.
+        if (bSeq !== bootSeq.current) return;
+        setGroqConfigured(false);
+      }
     } catch (err) {
       setError(message(err, "The analysis service is unavailable."));
     } finally {
-      setBooting(false);
-      setLoading(false);
+      if (bSeq === bootSeq.current) setBooting(false);
+      if (bSeq === bootSeq.current) setLoading(false);
     }
   }
 
@@ -329,13 +343,16 @@ export function Home() {
           <AnalystView
             comparison={comparison}
             disabled={!comparison}
+            groqConfigured={groqConfigured}
             question={question}
             setQuestion={setQuestion}
             answer={answer}
             asking={asking}
-            onAsk={async () => {
+            onAskAi={async () => {
               if (!comparison) return;
+              const seq = ++requestSeq.current;
               setAsking(true);
+              setAnswer(null);
               try {
                 const result = await askAnalyst({
                   question,
@@ -345,11 +362,36 @@ export function Home() {
                   category,
                   state: stateName,
                 });
+                if (seq !== requestSeq.current) return;
                 setAnswer(result);
               } catch (err) {
-                setError(err instanceof Error ? err.message : "Explain failed.");
+                if (seq !== requestSeq.current) return;
+                setError(err instanceof Error ? err.message : "AI Analyst request failed.");
               } finally {
-                setAsking(false);
+                if (seq === requestSeq.current) setAsking(false);
+              }
+            }}
+            onAskRule={async () => {
+              if (!comparison) return;
+              const seq = ++requestSeq.current;
+              setAsking(true);
+              setAnswer(null);
+              try {
+                const result = await askAnalyst({
+                  question: `rule: ${question}`,
+                  baseline_month: comparison.baseline_month,
+                  current_month: comparison.current_month,
+                  statuses: [status],
+                  category,
+                  state: stateName,
+                });
+                if (seq !== requestSeq.current) return;
+                setAnswer(result);
+              } catch (err) {
+                if (seq !== requestSeq.current) return;
+                setError(err instanceof Error ? err.message : "Rule-based analysis failed.");
+              } finally {
+                if (seq === requestSeq.current) setAsking(false);
               }
             }}
           />
@@ -500,7 +542,9 @@ function Overview({ analysis }: { analysis: Analysis }) {
                 <th className="py-2 pr-3 font-medium">Orders</th>
                 <th className="py-2 pr-3 font-medium">AOV</th>
                 <th className="py-2 pr-3 font-medium">Growth</th>
-                <th className="py-2 font-medium">Status</th>
+                <th className="py-2 font-medium" title="Indicates whether the overall dataset covers the full calendar month, independent of the selected order-status filter.">
+                  Month Coverage
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -728,24 +772,29 @@ function SliceChart({ title, hint, rows }: { title: string; hint: string; rows: 
 function AnalystView({
   comparison,
   disabled,
+  groqConfigured,
   question,
   setQuestion,
   answer,
   asking,
-  onAsk,
+  onAskAi,
+  onAskRule,
 }: {
   comparison: Comparison | null;
   disabled: boolean;
+  groqConfigured: boolean | null;
   question: string;
   setQuestion: (value: string) => void;
   answer: ExplainResult | null;
   asking: boolean;
-  onAsk: () => Promise<void>;
+  onAskAi: () => Promise<void>;
+  onAskRule: () => Promise<void>;
 }) {
+  const aiDisabled = disabled || asking || groqConfigured === false;
   return (
     <Panel
       title="Ask about this comparison"
-      hint="The request is sent only when you click Ask. Without a Gemini key the answer is labelled RULE-BASED and uses the calculated facts only. No customer-level data is sent."
+      hint="The request is sent only when you click a button. AI answers use Groq and are labelled AI-GENERATED. Rule-based answers use the deterministic analyst and are labelled RULE-BASED. No customer-level data is sent."
     >
       <div className="flex flex-wrap gap-2">
         {QUESTIONS.map((q) => (
@@ -767,21 +816,41 @@ function AnalystView({
           onChange={(e) => setQuestion(e.target.value)}
         />
       </label>
-      <button
-        type="button"
-        disabled={asking || disabled}
-        className="h-11 w-full rounded-md bg-accent px-4 text-sm font-medium text-surface disabled:opacity-60 sm:w-auto"
-        onClick={() => void onAsk()}
-      >
-        {asking ? "Working…" : "Ask the analyst"}
-      </button>
+      <div className="flex flex-wrap gap-2 mt-3">
+        <button
+          type="button"
+          disabled={aiDisabled}
+          className="h-11 w-full rounded-md bg-accent px-4 text-sm font-medium text-surface disabled:opacity-60 sm:w-auto"
+          onClick={() => void onAskAi()}
+        >
+          {asking ? "Working…" : "Ask AI Analyst (Groq)"}
+        </button>
+        <button
+          type="button"
+          disabled={asking || disabled}
+          className="h-11 w-full rounded-md border border-line px-4 text-sm font-medium text-ink disabled:opacity-60 sm:w-auto"
+          onClick={() => void onAskRule()}
+        >
+          {asking ? "Working…" : "Generate Rule-Based Analysis"}
+        </button>
+      </div>
       {!comparison ? (
         <p className="text-sm text-muted">Load a dataset with at least two complete months to ask about a change.</p>
+      ) : null}
+      {groqConfigured === false && comparison ? (
+        <p className="text-sm text-muted">
+          Groq is not configured on the backend. Set GROQ_API_KEY to use the AI Analyst. Rule-based analysis is still
+          available.
+        </p>
       ) : null}
       {answer ? (
         <div className="border-l-2 border-accent pl-3 text-sm leading-6">
           <p className="mb-2 text-xs font-semibold tracking-wide text-accent uppercase">{answer.label}</p>
-          <p>{answer.answer}</p>
+          {answer.error ? (
+            <p className="text-sm text-down">{answer.error}</p>
+          ) : answer.answer ? (
+            <p>{answer.answer}</p>
+          ) : null}
           {answer.observed?.length ? (
             <>
               <p className="mt-3 text-xs font-semibold tracking-wide text-muted uppercase">Observed in the data</p>

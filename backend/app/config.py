@@ -35,7 +35,7 @@ def load_dotenv(path: Path | None = None) -> None:
             os.environ[key] = value
 
 
-load_dotenv()
+load_dotenv(ROOT / "backend" / ".env")
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -69,6 +69,8 @@ MAX_UPLOAD_TOTAL_BYTES = _env_int("MAX_UPLOAD_TOTAL_MB", MAX_UPLOAD_MB * 6) * 10
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 HOST = os.environ.get("BACKEND_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PORT = _env_int("BACKEND_PORT", 8000)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
 ALLOWED_EXT = {".csv"}

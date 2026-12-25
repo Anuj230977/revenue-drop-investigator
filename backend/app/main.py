@@ -19,10 +19,10 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .analytics import analyze, category_analysis, region_analysis
-from .config import CORS_ORIGINS, DATA_DIR, HOST, PORT, ROOT
+from .config import CORS_ORIGINS, DATA_DIR, GROQ_API_KEY, GROQ_MODEL, HOST, PORT, ROOT
 from .db import connect, lock
 from .explain import rule_based
-from .gemini_client import explain_with_optional_model
+from .groq_client import explain_with_groq, is_configured as groq_is_configured
 from .importer import (
     ImportValidationError,
     activate_import,
@@ -228,14 +228,33 @@ def get_months(statuses: str = "delivered", category: str = "all", state: str = 
 
 @app.post("/api/explain")
 def post_explain(body: ExplainRequest) -> dict[str, Any]:
-    """User-initiated explanation. Gemini is used only when explicitly enabled."""
+    """User-initiated explanation. Uses Groq when configured, rule-based otherwise."""
     import_id = _require_import()
     result = analyze(
         import_id, body.baseline_month, body.current_month, body.statuses, body.category, body.state
     )
     if body.question.strip().lower().startswith("rule:"):
-        return rule_based(body.question, result)
-    return explain_with_optional_model(body.question, result)
+        clean_question = body.question.strip()[len("rule:"):].strip()
+        return rule_based(clean_question, result)
+    return explain_with_groq(body.question, result)
+
+
+@app.get("/api/groq/status")
+def groq_status() -> dict[str, Any]:
+    """Report whether Groq is configured (safe status only, no secrets).
+
+    Reads environment variables directly so runtime changes (e.g. test
+    monkeypatching) are reflected, avoiding stale module-import-time values.
+    Never exposes the API key.
+    """
+    import os
+
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    model = os.environ.get("GROQ_MODEL", "").strip()
+    return {
+        "configured": bool(api_key),
+        "model": model or None,
+    }
 
 
 # --------------------------------------------------------------------------

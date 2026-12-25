@@ -114,7 +114,8 @@ export type ImportResult = {
 export type ExplainResult = {
   mode: string;
   label: string;
-  answer: string;
+  answer: string | null;
+  error: string | null;
   observed?: string[];
   possible_explanations?: string[];
   limitations?: string[];
@@ -198,6 +199,10 @@ async function request(input: string, init?: RequestInit): Promise<Response> {
 
 export async function fetchHealth(): Promise<{ ok: boolean; dataset_loaded: boolean; import_id: string | null }> {
   return parse(await request("/api/health"));
+}
+
+export async function fetchGroqStatus(): Promise<{ configured: boolean; model: string | null }> {
+  return parse(await request("/api/groq/status"));
 }
 
 export async function loadDemo(): Promise<ImportResult> {

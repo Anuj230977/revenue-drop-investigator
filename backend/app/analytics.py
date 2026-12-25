@@ -370,7 +370,9 @@ def _comparison(
         "ticket_effect": round(ticket, 2),
         "reconciles": bool(reconciles),
         "payments_available": bool(not payments.empty),
-        "payment_total_on_included_orders": round(payment_total, 2),
+        "payment_total_on_included_orders": (
+            round(payment_total, 2) if not payments.empty else None
+        ),
         "categories": categories,
         "regions": regions,
     }

@@ -530,12 +530,12 @@ def test_analysis_exports_without_comparison():
     assert "Active filters: order status = delivered; category = all; state = all" in report.text
     explained = client.post(
         "/api/explain",
-        json={"question": "Why?", "baseline_month": "2025-01", "current_month": "2025-03"},
+        json={"question": "rule: Why?", "baseline_month": "2025-01", "current_month": "2025-03"},
     )
     assert explained.status_code == 200
     body = explained.json()
     assert body["mode"] == "rule-based"
-    assert "2025-03" in body["note"]
+    assert "not two complete months to compare" in body["answer"]
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +575,7 @@ def test_two_file_import_rolls_categories_to_unassigned_and_reports_missing_paym
     assert [row["key"] for row in comp["categories"]] == ["unassigned"]
     assert [row["key"] for row in comp["regions"]] == ["UNASSIGNED"]
     assert comp["payments_available"] is False
-    assert comp["payment_total_on_included_orders"] == 0.0
+    assert comp["payment_total_on_included_orders"] is None
     assert comp["baseline_gmv"] == 100.0
     assert comp["current_gmv"] == 70.0
 
