@@ -8,13 +8,14 @@ The React page calls `POST /api/analyze`. FastAPI asks DuckDB for one row per it
 
 | Module | Role |
 | --- | --- |
-| `backend/app/uploads.py` | Streams uploads to disk with size/count limits and safe names |
+| `backend/app/uploads.py` | Copies received uploads to disk in bounded chunks with size/count limits and safe names |
 | `backend/app/importer.py` | Detects Olist files, rejects bad rows, deduplicates, checks relationships, writes DuckDB |
 | `backend/app/analytics.py` | GMV, AOV, symmetric split, category and state contributions, strict month handling |
-| `backend/app/explain.py` | Rule-based sentences plus validators for model output |
-| `backend/app/gemini_client.py` | Optional Gemini call (aggregates only), skipped without a comparison |
+| `backend/app/explain.py` | Deterministic rule-based analyst (no model call or output validator) |
+| `backend/app/groq_client.py` | Optional Groq AI Analyst call (aggregates only), explicit errors, no silent fallback |
+| `backend/app/gemini_client.py` | Legacy unused Gemini helper, not wired into the API |
 | `backend/app/main.py` | HTTP routes, CORS, exports, safe error handling |
-| `src/routes/index.tsx` | Filters, charts, upload, Ask button, request sequencing |
+| `src/routes/index.tsx` | Filters, charts, upload, Ask AI Analyst (Groq) and Generate Rule-Based Analysis buttons, request sequencing |
 | `src/lib/revenue/api.ts` | The only frontend calls to the API, robust error parsing |
 
 ## Python ideas worth being able to say
@@ -26,7 +27,7 @@ The React page calls `POST /api/analyze`. FastAPI asks DuckDB for one row per it
 - `import_id` is how a second upload avoids stacking on top of the first. All import steps run in one transaction; a failure removes the partial upload directory.
 - Pydantic models (`AnalyzeRequest`) validate JSON before it reaches SQL.
 - FastAPI runs the endpoint functions. `TestClient` calls them without opening a port.
-- A FastAPI `UploadFile` is a spooled stream: reading it in 1 MB chunks while enforcing limits is what keeps memory bounded, instead of `await file.read()` followed by a size check.
+- A FastAPI `UploadFile` is spooled by Starlette before the route runs. The route then copies the received stream to disk in 1 MB chunks and checks the size limits during that copy; an oversized request can finish uploading before rejection, and the partial upload folder is removed on failure.
 
 ## The identity
 
@@ -57,9 +58,11 @@ Equal contribution is not a cause. It only says where the arithmetic moved.
 
 **How do you stop a partial month from looking like a crash?** Completeness checks the dataset's global first and last purchase dates against the whole calendar month. The partial month stays in the trend table labelled `Incomplete`, growth is suppressed, and explicit selection of it is rejected rather than replaced. Changing a filter while months are on auto asks the backend to auto-select again, so stale months never produce a confusing error.
 
-**How does the model stay honest?** The prompt only contains aggregates, the model is not called without a valid comparison, and its reply is parsed for amounts, percentages, state codes and direction words. Anything that does not match the fact table is rejected and the rule-based answer is shown.
+**How does the model stay honest?** The payload contains only aggregate statistics and your typed question, the model is not called without a valid comparison, and the system prompt tells the model not to invent figures or claim causes. There is no post-generation numeric, percentage, state-code or direction validator: answers are returned as generated and labelled AI-GENERATED, so they should be checked against the computed facts. The rule-based analyst is a separate deterministic path that uses no model.
 
-**Where is the key?** In the environment, read on the server. The browser bundle does not contain it. Tests leave the key empty and clear `GEMINI_ALLOW_LIVE`, so they cannot spend quota; live calls also require explicit `GEMINI_ALLOW_LIVE=1`.
+**Where is the key?** In `GROQ_API_KEY` in the backend environment (project-root `.env` loaded by `run.py`, or `backend/.env` for direct `uvicorn`), read on the server; the browser bundle does not contain it. There is no separate live-call opt-in flag: the key enables the button, and a request is sent only when the user clicks **Ask AI Analyst (Groq)**. Tests use fake keys and mocked clients, and the legacy Gemini tests remain only for the unused `gemini_client.py` helper.
+
+**What happens when Groq fails?** The API returns an explicit error response labelled `AI-GENERATED (Groq)` and does not silently fall back to rule-based text. Truncated responses stopped by the 1536-token completion cap are errors too. Clicking **Generate Rule-Based Analysis** is an explicit separate request that calls no model.
 
 **What would you test first?** A synthetic month with a hand-computed GMV, a duplicate order id, a zero price, two payment rows, and a short final month. `backend/tests/test_analytics.py` and `backend/tests/test_hardening.py` do that.
 

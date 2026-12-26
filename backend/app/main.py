@@ -35,6 +35,7 @@ from .importer import (
 )
 from .schemas import AnalyzeRequest, ExplainRequest
 from .synthetic import write_synthetic
+from .uploads import UploadBodyLimitMiddleware
 
 app = FastAPI(
     title="Revenue Drop Investigator",
@@ -43,6 +44,7 @@ app = FastAPI(
 )
 log = logging.getLogger(__name__)
 
+app.add_middleware(UploadBodyLimitMiddleware, path="/api/import")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -262,6 +264,16 @@ def groq_status() -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _neutralize_csv_formula(value: Any) -> Any:
+    """Prefix user-controlled text that starts with a spreadsheet formula trigger."""
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def _csv_response(name: str, header: list[str], rows: list[list[Any]]) -> PlainTextResponse:
     buffer = io.StringIO()
     writer = csv.writer(buffer, quoting=csv.QUOTE_MINIMAL)
@@ -305,7 +317,14 @@ def export_analysis(
     for kind, key in (("category", "categories"), ("state", "regions")):
         for row in comparison[key]:
             share = "" if row["share_of_delta"] is None else f"{row['share_of_delta']:.6f}"
-            rows.append([kind, row["key"], row["baseline"], row["current"], row["delta"], share])
+            rows.append([
+                kind,
+                _neutralize_csv_formula(row["key"]),
+                row["baseline"],
+                row["current"],
+                row["delta"],
+                share,
+            ])
     return _csv_response(
         "revenue_analysis.csv",
         ["slice", "key", "baseline_gmv", "current_gmv", "delta_gmv", "share_of_delta"],

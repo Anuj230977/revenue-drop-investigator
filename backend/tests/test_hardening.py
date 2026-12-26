@@ -17,13 +17,14 @@ from backend.app.explain import rule_based
 from backend.app.importer import (
     ImportValidationError,
     activate_import,
+    classify,
     ingest_files,
     list_imports,
     quality,
     remove_import_uploads,
     save_upload_streams,
 )
-from backend.app.main import app, build_markdown_report
+from backend.app.main import app, build_markdown_report, _neutralize_csv_formula
 
 ORDERS_HEADER = ["order_id", "customer_id", "order_status", "order_purchase_timestamp"]
 ITEMS_HEADER = ["order_id", "order_item_id", "product_id", "price", "freight_value"]
@@ -952,3 +953,549 @@ def test_gemini_is_skipped_when_no_comparison_and_payload_is_aggregate_only(
     assert answer["mode"] == "rule-based"
     assert "incomplete" in answer["note"]
     assert "not supported" not in text
+
+
+# ---------------------------------------------------------------------------
+# QA regressions: CSV formula injection and Latin-1 classification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r", "\n"])
+def test_csv_formula_prefixes_are_neutralized(prefix: str):
+    value = prefix + "1+1"
+    assert _neutralize_csv_formula(value) == "'" + value
+
+
+def test_csv_formula_neutralization_preserves_numbers_and_safe_text():
+    assert _neutralize_csv_formula(-12.5) == -12.5
+    assert _neutralize_csv_formula(-1) == -1
+    assert _neutralize_csv_formula(0.0) == 0.0
+    assert _neutralize_csv_formula("electronics") == "electronics"
+    assert _neutralize_csv_formula("a=1") == "a=1"
+    assert _neutralize_csv_formula(None) is None
+
+
+def test_analysis_csv_neutralizes_formula_labels_without_corrupting_numbers(tmp_path: Path):
+    client = TestClient(app)
+    orders = [
+        ("o1", "c1", "delivered", "2025-01-01 10:00:00"),
+        ("o2", "c2", "delivered", "2025-01-31 10:00:00"),
+        ("o3", "c1", "delivered", "2025-02-01 10:00:00"),
+        ("o4", "c2", "delivered", "2025-02-28 10:00:00"),
+    ]
+    items = [
+        ("o1", "1", "p1", "100.0", "0"),
+        ("o1", "2", "p2", "50.0", "0"),
+        ("o1", "3", "p5", "10.0", "0"),
+        ("o2", "1", "p3", "40.0", "0"),
+        ("o2", "2", "p4", "30.0", "0"),
+        ("o3", "1", "p1", "90.0", "0"),
+        ("o3", "2", "p2", "60.0", "0"),
+        ("o3", "3", "p5", "10.0", "0"),
+        ("o4", "1", "p3", "40.0", "0"),
+        ("o4", "2", "p4", "20.0", "0"),
+    ]
+    customers = [("c1", "=1+1"), ("c2", "@SP")]
+    products = [
+        ("p1", "=cmd|' /C calc'!A0"),
+        ("p2", "+1+1"),
+        ("p3", "-2+3"),
+        ("p4", "@SUM(A1)"),
+        ("p5", "safe_cat"),
+    ]
+    result = _ingest(
+        tmp_path / "formula-export",
+        orders=orders,
+        items=items,
+        customers=customers,
+        products=products,
+    )
+    activate_import(result["import_id"])
+
+    response = client.get(
+        "/api/export/analysis.csv",
+        params={"baseline_month": "2025-01", "current_month": "2025-02", "statuses": "delivered"},
+    )
+    assert response.status_code == 200, response.text
+    rows = list(csv.reader(io.StringIO(response.text)))
+    assert rows[0] == ["slice", "key", "baseline_gmv", "current_gmv", "delta_gmv", "share_of_delta"]
+    by_slice = {(row[0], row[1]): row for row in rows[1:]}
+
+    expected_categories = {
+        "'=cmd|' /c calc'!a0",
+        "'+1+1",
+        "'-2+3",
+        "'@sum(a1)",
+        "safe_cat",
+    }
+    actual_categories = {row[1] for row in rows[1:] if row[0] == "category"}
+    assert actual_categories == expected_categories
+
+    expected_states = {"'=1+1", "'@SP"}
+    actual_states = {row[1] for row in rows[1:] if row[0] == "state"}
+    assert actual_states == expected_states
+
+    # Negative amounts and negative shares remain numeric, not neutralized text.
+    worst = by_slice[("category", "'=cmd|' /c calc'!a0")]
+    assert worst[2:] == ["100.0", "90.0", "-10.0", "1.000000"]
+    loser = by_slice[("category", "'+1+1")]
+    assert loser[2:] == ["50.0", "60.0", "10.0", "-1.000000"]
+    safe = by_slice[("category", "safe_cat")]
+    assert safe[2:] == ["10.0", "10.0", "0.0", "-0.000000"]
+    assert by_slice[("state", "'=1+1")][2:] == ["160.0", "160.0", "0.0", "-0.000000"]
+    assert by_slice[("state", "'@SP")][2:] == ["70.0", "60.0", "-10.0", "1.000000"]
+    for row in rows[1:]:
+        assert not row[2].startswith("'")
+        assert not row[3].startswith("'")
+        assert not row[4].startswith("'")
+        assert not row[5].startswith("'")
+        float(row[2]), float(row[3]), float(row[4]), float(row[5])
+
+
+def _latin1_csv(path: Path, header: list[str], rows: list[tuple]) -> Path:
+    with path.open("w", newline="", encoding="latin-1") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerows(rows)
+    return path
+
+
+def test_latin1_csv_is_decoded_before_header_classification(tmp_path: Path):
+    products = _latin1_csv(
+        tmp_path / "olist_products_dataset.csv",
+        PROD_HEADER,
+        [("p1", "eletrônicos"), ("p2", "café")],
+    )
+    assert b"eletr\xf4nicos" in products.read_bytes()
+    with pytest.raises(UnicodeDecodeError):
+        products.read_bytes().decode("utf-8")
+    assert classify(products) == ("products", [])
+
+    translation = _latin1_csv(
+        tmp_path / "product_category_name_translation.csv",
+        TRANS_HEADER,
+        [("eletrônicos", "electronics"), ("café", "coffee")],
+    )
+    assert classify(translation) == ("translation", [])
+
+    # UTF-8 and UTF-8 BOM classification remain unchanged.
+    utf8 = tmp_path / "utf8_products.csv"
+    utf8.write_text("product_id,product_category_name\np1,eletrônicos\n", encoding="utf-8")
+    assert classify(utf8) == ("products", [])
+
+    bom = tmp_path / "bom_products.csv"
+    bom.write_bytes(
+        b"\xef\xbb\xbf"
+        + "product_id,product_category_name\np1,eletrônicos\n".encode("utf-8")
+    )
+    assert classify(bom) == ("products", [])
+
+    # Genuinely invalid files are still rejected and missing columns still reported.
+    unknown = _latin1_csv(tmp_path / "notes.csv", ["foo", "bar"], [("café", "1")])
+    assert classify(unknown) == (None, [])
+    with pytest.raises(ImportValidationError) as exc:
+        ingest_files([("notes.csv", unknown)], "latin1-bad")
+    assert "not a recognised Olist file" in str(exc.value)
+
+    missing_col = _latin1_csv(
+        tmp_path / "missing_col_products.csv",
+        ["product_category_name"],
+        [("café",)],
+    )
+    assert classify(missing_col) == ("products", ["product_id"])
+
+
+def test_latin1_csv_upload_classifies_and_imports_end_to_end(tmp_path: Path):
+    client = TestClient(app)
+    orders = _latin1_csv(
+        tmp_path / "olist_orders_dataset.csv",
+        ORDERS_HEADER,
+        [
+            ("o1", "c1", "delivered", "2025-01-01 10:00:00"),
+            ("o2", "c2", "delivered", "2025-01-31 10:00:00"),
+            ("o3", "c1", "delivered", "2025-02-01 10:00:00"),
+            ("o4", "c2", "delivered", "2025-02-28 10:00:00"),
+        ],
+    )
+    items = _latin1_csv(
+        tmp_path / "olist_order_items_dataset.csv",
+        ITEMS_HEADER,
+        [
+            ("o1", "1", "p1", "100.0", "0"),
+            ("o1", "2", "p2", "50.0", "0"),
+            ("o2", "1", "p1", "40.0", "0"),
+            ("o2", "2", "p2", "20.0", "0"),
+            ("o3", "1", "p1", "120.0", "0"),
+            ("o3", "2", "p2", "60.0", "0"),
+            ("o4", "1", "p1", "60.0", "0"),
+            ("o4", "2", "p2", "30.0", "0"),
+        ],
+    )
+    products = _latin1_csv(
+        tmp_path / "olist_products_dataset.csv",
+        PROD_HEADER,
+        [("p1", "eletrônicos"), ("p2", "café")],
+    )
+    translation = _latin1_csv(
+        tmp_path / "product_category_name_translation.csv",
+        TRANS_HEADER,
+        [("eletrônicos", "electronics"), ("café", "coffee")],
+    )
+    customers = _latin1_csv(
+        tmp_path / "olist_customers_dataset.csv",
+        ["customer_id", "customer_state", "customer_city"],
+        [("c1", "SP", "São Paulo"), ("c2", "RJ", "café")],
+    )
+    files = [orders, items, products, translation, customers]
+    payload = [("files", (p.name, p.read_bytes(), "text/csv")) for p in files]
+    response = client.post("/api/import", files=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["label"] == "UPLOADED CSV"
+    assert body["files"] == ["customers", "items", "orders", "products", "translation"]
+    assert body["unknown_files"] == []
+    assert body["counts"]["orders"] == 4
+    assert body["counts"]["customers"] == 2
+    assert body["counts"]["products"] == 2
+
+    analysis = client.post(
+        "/api/analyze",
+        json={
+            "baseline_month": "2025-01",
+            "current_month": "2025-02",
+            "statuses": ["delivered"],
+        },
+    )
+    assert analysis.status_code == 200, analysis.text
+    comparison = analysis.json()["comparison"]
+    assert comparison is not None
+    categories = {row["key"]: row for row in comparison["categories"]}
+    assert set(categories) == {"electronics", "coffee"}
+    assert categories["electronics"]["baseline"] == 140.0
+    assert categories["electronics"]["current"] == 180.0
+    assert categories["coffee"]["baseline"] == 70.0
+    assert categories["coffee"]["current"] == 90.0
+    assert comparison["delta_gmv"] == 60.0
+
+# ---------------------------------------------------------------------------
+# Early upload request-body limit
+# ---------------------------------------------------------------------------
+
+
+_MIN_ORDERS_CSV = (
+    b"order_id,customer_id,order_status,order_purchase_timestamp\n"
+    b"o1,c1,delivered,2025-01-31 10:00:00\n"
+)
+_MIN_ITEMS_CSV = (
+    b"order_id,order_item_id,product_id,price,freight_value\n"
+    b"o1,1,p1,100.0,0\n"
+)
+
+
+def _configure_upload_request_limit(
+    monkeypatch,
+    *,
+    per_file_bytes: int,
+    total_bytes: int,
+    max_files: int,
+    overhead_bytes: int,
+    per_file_overhead: int,
+) -> int:
+    monkeypatch.setattr(upload_mod, "MAX_UPLOAD_BYTES", per_file_bytes)
+    monkeypatch.setattr(upload_mod, "MAX_UPLOAD_TOTAL_BYTES", total_bytes)
+    monkeypatch.setattr(upload_mod, "MAX_UPLOAD_FILES", max_files)
+    monkeypatch.setattr(upload_mod, "MULTIPART_OVERHEAD_BYTES", overhead_bytes)
+    monkeypatch.setattr(upload_mod, "MULTIPART_OVERHEAD_PER_FILE_BYTES", per_file_overhead)
+    return upload_mod.upload_request_limit()
+
+
+def _raw_multipart(
+    files: list[tuple[str, bytes]],
+    *,
+    boundary: str = "testboundary",
+    extra_fields: list[tuple[str, bytes]] | None = None,
+) -> bytes:
+    parts: list[bytes] = []
+    for filename, data in files:
+        parts.append(
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="files"; '
+                f'filename="{filename}"\r\nContent-Type: text/csv\r\n\r\n'
+            ).encode()
+            + data
+            + b"\r\n"
+        )
+    for name, data in extra_fields or []:
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+            + data
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts)
+
+
+def _upload_tree_entries() -> set[str]:
+    root = upload_mod.UPLOAD_DIR
+    if not root.exists():
+        return set()
+    return {path.relative_to(root).as_posix() for path in root.rglob("*")}
+
+
+def _content_type(boundary: str = "testboundary") -> dict[str, str]:
+    return {"content-type": f"multipart/form-data; boundary={boundary}"}
+
+
+def test_upload_request_limit_rejects_oversized_content_length_before_parse(monkeypatch):
+    from starlette.formparsers import MultiPartParser
+
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=10_000,
+        total_bytes=512,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    assert limit == 656
+    client = TestClient(app)
+    before_tree = _upload_tree_entries()
+    before_imports = list_imports()
+    body = _raw_multipart([("olist_orders_dataset.csv", b"x" * 1000)])
+    assert len(body) > limit
+
+    async def _must_not_parse(_self):
+        raise AssertionError("multipart parser must not run for an oversized Content-Length")
+
+    monkeypatch.setattr(MultiPartParser, "parse", _must_not_parse)
+    response = client.post("/api/import", content=body, headers=_content_type())
+
+    assert response.status_code == 413
+    assert f"{limit}-byte request limit" in response.json()["detail"]
+    assert _upload_tree_entries() == before_tree
+    assert list_imports() == before_imports
+
+
+def test_upload_request_limit_rejects_oversized_chunked_body_without_content_length(monkeypatch):
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=10_000,
+        total_bytes=512,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    client = TestClient(app)
+    before_tree = _upload_tree_entries()
+    body = _raw_multipart([("olist_orders_dataset.csv", b"x" * (limit + 400))])
+
+    def _chunks():
+        for offset in range(0, len(body), 64):
+            yield body[offset : offset + 64]
+
+    response = client.post("/api/import", content=_chunks(), headers=_content_type())
+
+    assert response.status_code == 413
+    assert f"{limit}-byte request limit" in response.json()["detail"]
+    assert response.request.headers.get("content-length") is None
+    assert response.request.headers.get("transfer-encoding") == "chunked"
+    assert _upload_tree_entries() == before_tree
+
+
+def _run_upload_middleware(chunks, *, headers=None):
+    import asyncio
+
+    from starlette.responses import JSONResponse
+
+    state = {"offset": 0, "pulled": 0, "sent": []}
+
+    async def receive():
+        if state["offset"] >= len(chunks):
+            return {"type": "http.request", "body": b"", "more_body": False}
+        chunk = chunks[state["offset"]]
+        state["offset"] += 1
+        state["pulled"] += len(chunk)
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    async def downstream(scope, receive, send):
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+        await JSONResponse({"downstream": True})(scope, receive, send)
+
+    async def send(message):
+        state["sent"].append(message)
+
+    middleware = upload_mod.UploadBodyLimitMiddleware(downstream, path="/api/import")
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/import",
+        "headers": list(headers or []),
+    }
+
+    async def run():
+        await middleware(scope, receive, send)
+
+    asyncio.run(run())
+    return state
+
+
+def test_upload_body_limit_middleware_stops_reading_chunked_stream(monkeypatch):
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=10_000,
+        total_bytes=512,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    body = b"x" * (limit + 500)
+    chunks = [body[i : i + 64] for i in range(0, len(body), 64)]
+
+    state = _run_upload_middleware(chunks)
+
+    assert state["sent"][0]["status"] == 413
+    assert state["pulled"] <= limit + 64
+    assert state["pulled"] < len(body)
+
+
+def test_upload_body_limit_middleware_counts_actual_bytes_beyond_small_content_length(monkeypatch):
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=10_000,
+        total_bytes=512,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    body = b"x" * (limit + 500)
+    chunks = [body[i : i + 64] for i in range(0, len(body), 64)]
+
+    state = _run_upload_middleware(
+        chunks,
+        headers=[(b"content-length", b"10")],
+    )
+
+    assert state["sent"][0]["status"] == 413
+    assert state["pulled"] < len(body)
+
+
+def test_upload_request_limit_accepts_exactly_at_limit(monkeypatch):
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=512,
+        total_bytes=400,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    assert limit == 544
+    files = [
+        ("olist_orders_dataset.csv", _MIN_ORDERS_CSV),
+        ("olist_order_items_dataset.csv", _MIN_ITEMS_CSV),
+    ]
+    base = _raw_multipart(files, extra_fields=[("pad", b"")])
+    padding = limit - len(base)
+    assert padding > 0
+    body = _raw_multipart(files, extra_fields=[("pad", b"p" * padding)])
+    assert len(body) == limit
+
+    client = TestClient(app)
+    response = client.post("/api/import", content=body, headers=_content_type())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["counts"]["orders"] == 1
+
+
+def test_upload_request_limit_allows_normal_valid_upload(monkeypatch):
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=512,
+        total_bytes=400,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    files = [
+        ("olist_orders_dataset.csv", _MIN_ORDERS_CSV),
+        ("olist_order_items_dataset.csv", _MIN_ITEMS_CSV),
+    ]
+    body = _raw_multipart(files)
+    assert len(body) < limit
+
+    client = TestClient(app)
+    response = client.post("/api/import", content=body, headers=_content_type())
+
+    assert response.status_code == 200, response.text
+    catalog = response.json()
+    stored = upload_mod.UPLOAD_DIR / catalog["import_id"]
+    assert (stored / "olist_orders_dataset.csv").read_bytes() == _MIN_ORDERS_CSV
+    assert (stored / "olist_order_items_dataset.csv").read_bytes() == _MIN_ITEMS_CSV
+
+
+def test_upload_request_limit_does_not_affect_other_routes(monkeypatch):
+    limit = _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=1,
+        total_bytes=1,
+        max_files=1,
+        overhead_bytes=0,
+        per_file_overhead=0,
+    )
+    assert limit == 1
+
+    client = TestClient(app)
+    assert client.get("/api/health").status_code == 200
+    response = client.post(
+        "/api/imports/missing/activate",
+        content=b"x" * 100,
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 404
+    assert response.status_code != 413
+
+
+def test_upload_request_limit_preserves_per_file_and_total_limits(monkeypatch):
+    client = TestClient(app)
+
+    # Per-file limit: request body is within the early cap, then storage rejects.
+    _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=64,
+        total_bytes=2000,
+        max_files=2,
+        overhead_bytes=128,
+        per_file_overhead=8,
+    )
+    oversized_file = (
+        b"order_id,customer_id,order_status,order_purchase_timestamp\n" + b"x" * 200
+    )
+    response = client.post(
+        "/api/import",
+        files=[("files", ("olist_orders_dataset.csv", oversized_file, "text/csv"))],
+    )
+    assert response.status_code == 400, response.text
+    assert "exceeds" in response.json()["detail"]
+
+    # Batch-total limit: each file is allowed, but together they exceed the cap.
+    _configure_upload_request_limit(
+        monkeypatch,
+        per_file_bytes=500,
+        total_bytes=250,
+        max_files=2,
+        overhead_bytes=512,
+        per_file_overhead=16,
+    )
+    before_tree = _upload_tree_entries()
+    response = client.post(
+        "/api/import",
+        files=[
+            ("files", ("olist_orders_dataset.csv", b"x" * 150, "text/csv")),
+            ("files", ("olist_order_items_dataset.csv", b"y" * 150, "text/csv")),
+        ],
+    )
+    assert response.status_code == 400, response.text
+    assert "total size limit" in response.json()["detail"]
+    assert _upload_tree_entries() == before_tree

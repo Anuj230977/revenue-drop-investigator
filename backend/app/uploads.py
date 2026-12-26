@@ -16,6 +16,11 @@ import uuid
 from pathlib import Path
 from typing import BinaryIO, Iterable
 
+from starlette.datastructures import Headers
+from starlette.formparsers import MultiPartException
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 from .config import (
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_FILES,
@@ -23,6 +28,21 @@ from .config import (
     UPLOAD_CHUNK_BYTES,
     UPLOAD_DIR,
 )
+
+# The raw HTTP request includes multipart boundaries and part headers on top of
+# the uploaded file bytes. Keep that framing budget small and bounded.
+MULTIPART_OVERHEAD_BYTES = 16 * 1024
+MULTIPART_OVERHEAD_PER_FILE_BYTES = 1024
+
+
+def upload_request_limit() -> int:
+    """Maximum raw request-body size accepted for one upload request."""
+    return (
+        MAX_UPLOAD_TOTAL_BYTES
+        + MULTIPART_OVERHEAD_BYTES
+        + MAX_UPLOAD_FILES * MULTIPART_OVERHEAD_PER_FILE_BYTES
+    )
+
 
 _BAD_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED = {
@@ -34,6 +54,83 @@ _WINDOWS_RESERVED = {
 
 class ImportValidationError(ValueError):
     """Raised for any user-correctable import problem."""
+
+
+class UploadBodyLimitMiddleware:
+    """Bound the raw request body for ``POST /api/import`` before upload storage.
+
+    Content-Length is only used as an early rejection hint; every received body
+    chunk is counted too, so chunked requests (and a false smaller
+    Content-Length) are still limited. The body is never buffered here. Once the
+    limit is crossed, no further body chunks are read, the multipart parser is
+    ended early, and the downstream response is replaced with HTTP 413.
+    """
+
+    def __init__(self, app: ASGIApp, *, path: str = "/api/import") -> None:
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") != self.path
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        limit = upload_request_limit()
+        detail = f"Upload request body exceeds the {limit}-byte request limit."
+        raw_length = Headers(scope=scope).get("content-length")
+        if raw_length is not None:
+            try:
+                declared = int(raw_length.strip())
+            except ValueError:
+                declared = None
+            if declared is not None and declared > limit:
+                response = JSONResponse({"detail": detail}, status_code=413)
+                await response(scope, receive, send)
+                return
+
+        received = 0
+        overflowed = False
+        response_sent = False
+
+        async def limited_receive() -> Message:
+            nonlocal received, overflowed
+            if overflowed:
+                raise MultiPartException("Upload request body limit exceeded.")
+            message = await receive()
+            if message["type"] == "http.request":
+                body = message.get("body", b"")
+                if received + len(body) > limit:
+                    overflowed = True
+                    # Abort form parsing before the route runs. Starlette
+                    # catches MultiPartException to close any spooled upload
+                    # files, and limited_send replaces the resulting response.
+                    raise MultiPartException("Upload request body limit exceeded.")
+                received += len(body)
+            return message
+
+        async def limited_send(message: Message) -> None:
+            nonlocal response_sent
+            if not overflowed:
+                await send(message)
+                return
+            if not response_sent:
+                response_sent = True
+                response = JSONResponse({"detail": detail}, status_code=413)
+                await response(scope, receive, send)
+
+        try:
+            await self.app(scope, limited_receive, limited_send)
+        except Exception:
+            if not overflowed:
+                raise
+        if overflowed and not response_sent:
+            response_sent = True
+            response = JSONResponse({"detail": detail}, status_code=413)
+            await response(scope, receive, send)
 
 
 def safe_filename(filename: str) -> str:

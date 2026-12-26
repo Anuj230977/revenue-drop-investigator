@@ -121,18 +121,30 @@ class _TmpFile:
 
 
 def _headers(path: Path) -> list[str]:
-    con = duckdb.connect()
+    tmp: Path | None = None
     try:
-        row = con.execute(
-            "SELECT * FROM read_csv(?, header=true, all_varchar=true, "
-            "normalize_names=true, sample_size=20) LIMIT 0",
-            [str(path)],
-        ).description
-        return [(c[0] or "").strip().lower() for c in row]
+        target = path
+        if not _is_utf8(path):
+            tmp = _transcode_latin1(path)
+            target = tmp
+        con = duckdb.connect()
+        try:
+            row = con.execute(
+                "SELECT * FROM read_csv(?, header=true, all_varchar=true, "
+                "normalize_names=true, sample_size=20) LIMIT 0",
+                [str(target)],
+            ).description
+            return [(c[0] or "").strip().lower() for c in row]
+        finally:
+            con.close()
     except Exception:
         return []
     finally:
-        con.close()
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def classify(path: Path) -> tuple[str | None, list[str]]:

@@ -11,11 +11,12 @@ React 19 + Recharts (src/routes/index.tsx)
         |  /api/* JSON (proxied by Vite dev server)
         v
 FastAPI (backend/app/main.py)
-        |-- uploads.py    streaming upload limits, safe names, byte-preserving store
+        |-- uploads.py    bounded-chunk upload limits, safe names, byte-preserving store
         |-- importer.py   CSV -> validated tables in DuckDB
         |-- analytics.py  Pandas/NumPy metric engine
-        |-- explain.py    rule-based analyst + fact validators
-        `-- gemini_client.py  optional google-genai call (aggregates only)
+        |-- explain.py    deterministic rule-based analyst (no model call)
+        |-- groq_client.py  optional Groq AI Analyst call (aggregates only)
+        `-- gemini_client.py legacy unused Gemini helper (not wired into the API)
         |
         v
 DuckDB  backend/data/analytics.duckdb  (+ preserved raw uploads)
@@ -23,11 +24,14 @@ DuckDB  backend/data/analytics.duckdb  (+ preserved raw uploads)
 
 ## Import flow
 
-1. `POST /api/import` streams each uploaded file in 1 MB chunks to
-   `backend/data/uploads/<import_id>/<safe-basename>`. The extension, file
-   count, per-file limit (`MAX_UPLOAD_MB`) and batch total limit
-   (`MAX_UPLOAD_TOTAL_MB`) are checked while streaming; a file is never read
-   completely into memory first. The exact uploaded bytes are preserved.
+1. `POST /api/import` receives the multipart request and copies each uploaded
+   file in 1 MB chunks to `backend/data/uploads/<import_id>/<safe-basename>`.
+   The extension, file count, per-file limit (`MAX_UPLOAD_MB`) and batch total
+   limit (`MAX_UPLOAD_TOTAL_MB`) are checked during that on-disk copy, not
+   while the HTTP request body is still being read; an oversized request can
+   therefore finish uploading before it is rejected. The copy aborts when a
+   limit is crossed and the partial upload folder is removed. The exact
+   uploaded bytes are preserved.
 2. Each `.csv` is classified by its header columns, not its file name. The six
    Olist revenue files are recognised (orders and items are required; payments,
    customers, products and translation are optional). Known supplementary Olist
@@ -108,7 +112,7 @@ contributions" when a negative contribution actually exists.
 | `GET /api/health` | Liveness, active dataset and row counts |
 | `GET /api/dataset` | Active dataset metadata, months, filter options |
 | `POST /api/demo/load` | Load the labelled synthetic dataset (serialized by a lock) |
-| `POST /api/import` | Multi-file Olist upload (streamed) |
+| `POST /api/import` | Multi-file Olist upload (copied to disk in bounded chunks) |
 | `GET /api/imports` | Import history |
 | `POST /api/imports/{id}/activate` | Switch the active dataset |
 | `GET /api/quality` | Quality report with summary and files |
@@ -116,7 +120,8 @@ contributions" when a negative contribution actually exists.
 | `GET /api/categories` | Category contribution view |
 | `GET /api/regions` | Regional contribution view |
 | `GET /api/months` | Monthly trend and comparison |
-| `POST /api/explain` | AI analyst (rule-based unless live Gemini enabled) |
+| `POST /api/explain` | AI Analyst: Groq when configured and `rule:` is not prefixed; explicit `rule:` requests use the rule-based analyst |
+| `GET /api/groq/status` | Safe Groq configuration status (`configured` flag and raw `GROQ_MODEL` override; never the key) |
 | `GET /api/export/report.md` | Markdown report (409 without a comparison) |
 | `GET /api/export/bundle` | JSON bundle (409 without a comparison) |
 | `GET /api/export/analysis.csv` | Category and state contributions (409 without a comparison) |
@@ -128,14 +133,48 @@ are logged server-side and returned as a safe generic message.
 
 ## AI
 
-`gemini_client.py` sends only month totals, order counts, AOV, decomposition
-effects and per-slice GMV. It never sends customer ids, order ids or raw rows,
-and it does not call Gemini at all when there is no valid comparison. A live
-call requires `GEMINI_API_KEY` plus `GEMINI_ALLOW_LIVE=1`, so development and
-tests never spend quota. Returned text is validated against the fact table:
-unsupported amounts (including comma/space/decimal variants), wrong
-percentages, unknown state codes, date/year spans and contradicted directions
-cause rejection, and the labelled rule-based answer is returned instead.
+The active AI Analyst is the optional Groq integration in `groq_client.py`. It
+is reached only through `POST /api/explain` for requests whose question does
+not start with `rule:`, and the UI sends such a request only when the user
+clicks **Ask AI Analyst (Groq)**. There is no automatic call at startup or
+while browsing.
+
+- **Configuration and gating:** a key in `GROQ_API_KEY` on the backend enables
+  the AI Analyst. `GROQ_MODEL` overrides the model; when unset or empty, the
+  backend requests `llama-3.1-8b-instant`. There is no separate live-call
+  opt-in flag for Groq. `GET /api/groq/status` returns only whether a key is
+  configured and the raw `GROQ_MODEL` override (`null` when unset), never the
+  key. The UI disables **Ask AI Analyst (Groq)** when the status reports no
+  key; **Generate Rule-Based Analysis** remains available without one.
+- **Aggregate-only payload:** the request contains the question text, baseline
+  and current month names and incomplete flags, GMV/orders/AOV/shipping totals
+  and deltas, volume and ticket effects, reconciliation and payment
+  aggregates, per-category and per-state contribution rows
+  (baseline/current/delta/share), complete-month trend rows, and active
+  filters. It contains no customer ids, order ids or raw dataset rows.
+- **Comparison requirement:** `explain_with_groq` does not call Groq when there
+  is no valid comparison; it returns an explicit error response instead.
+- **Limits and errors:** requests use compact JSON and
+  `GROQ_MAX_COMPLETION_TOKENS = 1536`. Missing key, missing SDK, network/auth/
+  rate-limit failures, empty responses and responses stopped by the completion
+  cap (`finish_reason == "length"`) all return `mode: "error"` with a sanitized
+  message that never includes raw provider error bodies or credentials. There
+  is no silent fallback to the rule-based answer.
+- **No response validator:** the system prompt instructs the model to answer
+  only from the supplied aggregates, not invent or infer figures, avoid causal
+  claims, separate observed patterns from possible explanations, and flag
+  incomplete months. Responses are returned as generated and labelled
+  `AI-GENERATED (Groq · <model>)`; there is no post-generation validator for
+  amounts, percentages, state codes, date spans or direction, and unsupported
+  claims are not rejected or replaced.
+- **Rule-based path:** `explain.py` builds a deterministic narrative directly
+  from the analysis payload, makes no model or network call, and is labelled
+  `RULE-BASED (no model called)`. It lists the top category and state movers in
+  either direction.
+- **Legacy helper:** `gemini_client.py` remains in the tree for historical
+  reference but is not wired into the API or active code path. Its legacy
+  config constants and unit tests are unused test-only paths and are not part
+  of the current AI Analyst.
 
 ## Processes
 
