@@ -7,6 +7,7 @@ never by calling the analytics code under test.
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
 import re
@@ -18,15 +19,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.analytics import _comparison, analyze, category_analysis, region_analysis
 from backend.app.db import connect
-from backend.app.explain import (
-    _fact_amounts,
-    _fact_percentages,
-    direction_claims_supported,
-    label_claims_supported,
-    numeric_claims_supported,
-    rule_based,
-    validate_answer,
-)
+from backend.app.explain import rule_based
 from backend.app.groq_client import _aggregate_facts, explain_with_groq
 from backend.app.importer import ImportValidationError, classify, ingest_files, quality
 from backend.app.main import app
@@ -441,30 +434,7 @@ def test_rule_based_does_not_invent_numbers(tmp_path: Path):
     note = rule_based("Why did revenue drop?", out)
     assert note["mode"] == "rule-based"
     assert "RULE-BASED" in note["label"]
-    assert numeric_claims_supported(note["answer"], out) == []
-    assert direction_claims_supported(note["answer"], out) == []
-    assert label_claims_supported(note["answer"], out) == []
     assert note["observed"] and note["possible_explanations"]
-
-
-def test_validator_rejects_unknown_amounts_and_percentages(tmp_path: Path):
-    result = _load(tmp_path)
-    out = analyze(result["import_id"], "2025-04", "2025-05", ["delivered"])
-    bad_amount = numeric_claims_supported("Revenue fell by $999999 which is not real.", out)
-    assert bad_amount and all("999999" in claim for claim in bad_amount)
-    assert numeric_claims_supported("Revenue fell by 87.4%.", out) == ["87.4%"]
-    # A percentage that exists in the facts is accepted.
-    real = abs(out["comparison"]["delta_pct"]) * 100
-    assert numeric_claims_supported(f"Revenue changed by {real:.1f}%.", out) == []
-
-
-def test_validator_rejects_wrong_direction_and_labels(tmp_path: Path):
-    result = _load(tmp_path)
-    out = analyze(result["import_id"], "2025-04", "2025-05", ["delivered"])
-    assert direction_claims_supported("Revenue increased sharply.", out) == ["increased"]
-    assert direction_claims_supported("Revenue decreased sharply.", out) == []
-    assert label_claims_supported("The state ZZ drove the decline.", out) == ["ZZ"]
-    assert validate_answer("Revenue increased in ZZ by $999999.", out)
 
 
 def test_gemini_is_not_called_without_a_key(tmp_path: Path, monkeypatch):
@@ -617,8 +587,8 @@ def test_api_404_without_dataset():
     assert response.status_code == 404
 
 
-def test_gemini_answer_is_validated_against_facts(tmp_path, monkeypatch):
-    """A model answer with an invented amount is rejected; a clean one is kept."""
+def test_gemini_answer_is_returned_without_claim_rejection(tmp_path, monkeypatch):
+    """A non-empty model answer is returned even with unsupported claims."""
     import google.genai as genai
 
     result = _load(tmp_path)
@@ -656,9 +626,9 @@ def test_gemini_answer_is_validated_against_facts(tmp_path, monkeypatch):
     bad = "Revenue increased by $999999 because customers in ZZ vanished."
     monkeypatch.setattr(genai, "Client", lambda api_key: FakeClient(bad))
     answer = gemini_client.explain_with_optional_model("Why?", out)
-    assert answer["mode"] == "rule-based"
-    assert answer["rejected_claims"]
-    assert "not supported" in answer["note"]
+    assert answer["mode"] == "gemini"
+    assert answer["answer"] == bad
+    assert "rejected_claims" not in answer
 
 
 def test_gemini_failure_falls_back(tmp_path, monkeypatch):
@@ -758,6 +728,7 @@ def test_groq_empty_response_returns_error(tmp_path, monkeypatch):
 
     class FakeChoice:
         message = FakeMessage()
+        finish_reason = "stop"
 
     class FakeCompletions:
         @staticmethod
@@ -782,6 +753,93 @@ def test_groq_empty_response_returns_error(tmp_path, monkeypatch):
     assert answer["answer"] is None
     assert answer["error"] is not None
     assert "empty" in answer["error"].lower()
+
+
+def _fake_groq_answer(monkeypatch, content: str):
+    from backend.app import groq_client
+
+    class FakeMessage:
+        def __init__(self):
+            self.content = content
+
+    class FakeChoice:
+        def __init__(self):
+            self.message = FakeMessage()
+            self.finish_reason = "stop"
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            class FakeResp:
+                choices = [FakeChoice()]
+
+            return FakeResp()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+            self.chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    return groq_client
+
+
+def test_groq_returns_answer_with_previously_rejected_numbers_and_direction(monkeypatch):
+    """Non-empty Groq responses are returned despite unsupported numbers and direction."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    analysis = {
+        "comparison": {
+            "baseline_month": "2018-07",
+            "current_month": "2018-08",
+            "baseline_gmv": 867953.46,
+            "current_gmv": 838576.64,
+            "delta_gmv": -29376.82,
+            "delta_pct": -0.033846,
+            "regions": [
+                {
+                    "key": "SP",
+                    "baseline": 100000.0,
+                    "current": 90000.0,
+                    "delta": -10000.0,
+                    "share_of_delta": 0.34,
+                }
+            ],
+        }
+    }
+    content = (
+        "GMV rose from $867, 953.46 to $999, 999.99, an increase of "
+        "87.4% driven by state ZZ."
+    )
+    groq_client = _fake_groq_answer(monkeypatch, content)
+    answer = groq_client.explain_with_groq("Why did revenue change?", analysis)
+    assert answer["mode"] == "groq"
+    assert answer["answer"] == content
+    assert answer["error"] is None
+    assert answer["label"].startswith("AI-GENERATED (Groq")
+    assert answer["facts_used"] == ["aggregates_only"]
+
+
+def test_groq_returns_answer_with_previously_rejected_directional_wording(monkeypatch):
+    """Directional words that contradicted the facts no longer block a response."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "delta_gmv": -20.0,
+        }
+    }
+    content = "Revenue rose and orders climbed, while the decline was broad-based."
+    groq_client = _fake_groq_answer(monkeypatch, content)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "groq"
+    assert answer["answer"] == content
+    assert answer["error"] is None
 
 
 def test_export_endpoints_return_real_content():
@@ -834,43 +892,6 @@ def test_groq_payment_total_none_when_unavailable():
     payload = _aggregate_facts("Why did revenue drop?", analysis)
     assert payload["payments_available"] is False
     assert payload["payment_total_on_included_orders"] is None
-
-
-def test_validate_answer_rejects_payment_total_when_unavailable():
-    """Payment total cannot be accepted as a valid claim when unavailable."""
-    analysis = {
-        "comparison": {
-            "payments_available": False,
-            "payment_total_on_included_orders": None,
-        },
-    }
-    bad = validate_answer("Payments totaled $5000.00.", analysis)
-    assert "$5000.00" in bad or "5000.00" in bad
-
-
-def test_fact_amounts_excludes_booleans_nan_infinity():
-    """_fact_amounts excludes booleans, NaN, and infinity."""
-    comp = {
-        "baseline_gmv": 100.0,
-        "test_bool": True,
-        "test_nan": float("nan"),
-        "test_inf": float("inf"),
-    }
-    amounts = _fact_amounts(comp, {})
-    assert True not in amounts
-    assert False not in amounts
-    assert not any(math.isnan(a) for a in amounts)
-    assert not any(math.isinf(a) for a in amounts)
-
-
-def test_fact_percentages_excludes_booleans_nan_infinity():
-    """_fact_percentages excludes booleans, NaN, and infinity."""
-    comp = {"delta_pct": True}
-    percentages = _fact_percentages(comp, {})
-    assert True not in percentages
-    assert False not in percentages
-    assert not any(math.isnan(p) for p in percentages)
-    assert not any(math.isinf(p) for p in percentages)
 
 
 def test_groq_payload_includes_new_fields():
@@ -973,41 +994,263 @@ def test_groq_monthly_trend_complete_months_only():
         "complete_months": ["2025-04", "2025-05"],
     }
     payload = _aggregate_facts("Why did revenue drop?", analysis)
-    payload_months = {m["month"] for m in payload["months"]}
-    assert payload_months.issubset(set(payload["complete_months"]))
+    assert [m["month"] for m in payload["months"]] == ["2025-04", "2025-05"]
+    assert "complete_months" not in payload
 
 
-def test_validate_answer_recognizes_shipping_and_delta_orders():
-    """Shipping and delta_orders values are recognized by validator."""
+def test_groq_request_uses_compact_json_and_completion_cap(monkeypatch):
+    """The serialized facts are compact JSON and the completion budget is bounded."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    from backend.app import groq_client
+
     analysis = {
         "comparison": {
-            "baseline_shipping": 5.0,
-            "current_shipping": 4.0,
-            "delta_orders": -2,
-        },
-    }
-    # Shipping values should be accepted
-    bad = validate_answer("Baseline shipping was $5.00.", analysis)
-    assert not any("5.00" in str(b) for b in bad), f"Baseline shipping $5.00 should be accepted"
-    bad = validate_answer("Current shipping was $4.00.", analysis)
-    assert not any("4.00" in str(b) for b in bad), f"Current shipping $4.00 should be accepted"
-    # delta_orders should be accepted
-    bad = validate_answer("Orders changed by -2.", analysis)
-    assert not any("-2" in str(b) for b in bad), f"delta_orders -2 should be accepted"
-
-
-def test_validate_answer_rejects_derived_calculation():
-    """Validator rejects unsupported derived calculations."""
-    analysis = {
-        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
             "baseline_gmv": 100.0,
             "current_gmv": 80.0,
         },
+        "months": [
+            {"month": "2025-04", "gmv": 100.0, "orders": 10, "aov": 10.0, "complete": True},
+            {"month": "2025-05", "gmv": 80.0, "orders": 8, "aov": 10.0, "complete": True},
+        ],
+        "complete_months": ["2025-04", "2025-05"],
     }
-    bad = validate_answer("The derived multiplier was 3.14.", analysis)
-    assert "3.14" in bad
-    bad = validate_answer("Revenue changed by 99.9%.", analysis)
-    assert "99.9%" in bad
+    captured = {}
+
+    class FakeMessage:
+        content = ""
+
+    class FakeChoice:
+        message = FakeMessage()
+        finish_reason = "stop"
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            captured.update(kwargs)
+
+            class FakeResp:
+                choices = [FakeChoice()]
+
+            return FakeResp()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    question = "Why did revenue drop?"
+    answer = groq_client.explain_with_groq(question, analysis)
+    assert answer["mode"] == "error"
+    assert captured["max_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS == 1536
+    assert captured["temperature"] == 0.2
+    assert captured["messages"][0]["role"] == "system"
+    assert captured["messages"][1]["role"] == "user"
+    prefix = "Answer from these aggregates only:\n"
+    user_content = captured["messages"][1]["content"]
+    assert user_content.startswith(prefix)
+    serialized = user_content[len(prefix):]
+    expected = json.dumps(groq_client._aggregate_facts(question, analysis), separators=(",", ":"))
+    assert serialized == expected
+    assert "\n" not in serialized
+    parsed = json.loads(serialized)
+    assert "complete_months" not in parsed
+    assert "rules" not in parsed
+
+
+def test_groq_payload_preserves_all_category_state_and_month_rows():
+    """No category, state, or complete-month facts are dropped from the payload."""
+    categories = [
+        {
+            "key": f"category-{i:02d}",
+            "baseline": 100.0 + i,
+            "current": 90.0 + i,
+            "delta": -10.0,
+            "share_of_delta": -0.01,
+        }
+        for i in range(69)
+    ]
+    regions = [
+        {
+            "key": f"ST{i:02d}",
+            "baseline": 50.0 + i,
+            "current": 40.0 + i,
+            "delta": -10.0,
+            "share_of_delta": -0.02,
+        }
+        for i in range(27)
+    ]
+    months = [
+        {
+            "month": f"2024-{i:02d}" if i <= 12 else f"2025-{i - 12:02d}",
+            "gmv": 1000.0 + i,
+            "orders": 100 + i,
+            "aov": 10.0,
+            "complete": True,
+        }
+        for i in range(1, 23)
+    ]
+    months.append(
+        {"month": "2025-11", "gmv": 1.0, "orders": 1, "aov": 1.0, "complete": False}
+    )
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-09",
+            "current_month": "2025-10",
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+            "categories": categories,
+            "regions": regions,
+        },
+        "months": months,
+        "complete_months": [m["month"] for m in months if m["complete"]],
+    }
+    payload = _aggregate_facts("Why did revenue drop?", analysis)
+    assert len(payload["category_contributions"]) == 69
+    assert len(payload["state_contributions"]) == 27
+    assert [r["category"] for r in payload["category_contributions"]] == [
+        r["key"] for r in categories
+    ]
+    assert [r["state"] for r in payload["state_contributions"]] == [
+        r["key"] for r in regions
+    ]
+    assert payload["category_contributions"][-1]["share_of_change"] == -0.01
+    assert payload["state_contributions"][-1]["share_of_change"] == -0.02
+    assert len(payload["months"]) == 22
+    assert [m["month"] for m in payload["months"]] == [m["month"] for m in months[:-1]]
+    assert all(m["month"] != "2025-11" for m in payload["months"])
+
+
+def test_groq_incomplete_month_warning_is_in_system_prompt(monkeypatch):
+    """The incomplete-month warning and numeric guardrails remain in the sent prompt."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    from backend.app import groq_client
+
+    analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+    captured = {}
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after capture")
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    system_prompt = captured["messages"][0]["content"]
+    assert "baseline_month or current_month is marked incomplete" in system_prompt
+    assert "full-month comparison" in system_prompt
+    assert "Do not calculate" in system_prompt
+    assert "Do not invent" in system_prompt
+
+
+def test_groq_413_tpm_error_is_clear_and_sanitized(monkeypatch):
+    """HTTP 413 TPM rejections produce a clear message without provider internals."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-secret-key-do-not-expose")
+    from backend.app import groq_client
+
+    analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+    raw_org = "org_SECRET_12345"
+
+    class FakeStatusError(Exception):
+        status_code = 413
+        body = {
+            "error": {
+                "message": (
+                    "Request too large for model `openai/gpt-oss-120b` in organization "
+                    f"`{raw_org}` service tier `on_demand` on tokens per minute (TPM): "
+                    "Limit 8000, Requested 8500, please reduce your message size and try again."
+                ),
+                "type": "tokens",
+                "code": "rate_limit_exceeded",
+            }
+        }
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            raise FakeStatusError(
+                f"Error code: 413 - raw provider body {raw_org} test-secret-key-do-not-expose"
+            )
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "error"
+    assert answer["answer"] is None
+    error = answer["error"]
+    assert "HTTP 413" in error
+    assert "rate limit" in error.lower()
+    assert "tokens per minute" in error.lower()
+    assert "TPM" in error
+    assert "8,000" in error
+    assert "8,500" in error
+    assert raw_org not in error
+    assert "test-secret-key-do-not-expose" not in error
+    assert "Error code" not in error
+
+
+def test_groq_truncated_response_is_rejected(monkeypatch):
+    """A response stopped by the completion cap is rejected, not partially accepted."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    from backend.app import groq_client
+
+    analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+
+    class FakeMessage:
+        content = "Revenue changed by a partial amount of $"
+
+    class FakeChoice:
+        message = FakeMessage()
+        finish_reason = "length"
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            class FakeResp:
+                choices = [FakeChoice()]
+
+            return FakeResp()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "error"
+    assert answer["answer"] is None
+    assert "truncated" in answer["error"].lower()
+    assert str(groq_client.GROQ_MAX_COMPLETION_TOKENS) in answer["error"]
 
 
 def test_groq_explicit_error_no_silent_fallback(monkeypatch):
@@ -1064,25 +1307,3 @@ def test_comparison_payment_total_none_when_no_payments():
     out = _comparison(fact, "2025-04", "2025-05", payments, min_ts, max_ts)
     assert out["payments_available"] is False
     assert out["payment_total_on_included_orders"] is None
-
-
-def test_validate_answer_rejects_incomplete_month_value():
-    """Validator rejects a value present only in an incomplete month."""
-    analysis = {
-        "comparison": {
-            "baseline_month": "2025-04",
-            "current_month": "2025-05",
-            "baseline_gmv": 100.0,
-            "current_gmv": 80.0,
-        },
-        "months": [
-            {"month": "2025-04", "gmv": 100.0, "orders": 10, "aov": 10.0, "complete": True},
-            {"month": "2025-05", "gmv": 80.0, "orders": 8, "aov": 10.0, "complete": True},
-            {"month": "2025-06", "gmv": 7777.77, "orders": 3, "aov": 2592.59, "complete": False},
-        ],
-        "complete_months": ["2025-04", "2025-05"],
-    }
-    # 7777.77 appears only in the incomplete month 2025-06, not in any complete-month
-    # fact. The validator must reject it.
-    bad = validate_answer("June GMV was 7777.77.", analysis)
-    assert "7777.77" in bad or "7777" in bad

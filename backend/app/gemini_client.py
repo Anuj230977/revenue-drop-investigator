@@ -9,9 +9,7 @@ Privacy and cost rules
 * A live call happens only when a key is present, the user pressed Ask, and
   ``GEMINI_ALLOW_LIVE=1`` is set. Otherwise the labelled rule-based analyst
   answers, so development and tests never spend quota.
-* Model text is validated against the calculated facts. Unsupported amounts,
-  percentages, state codes or directions cause a rejection and the rule-based
-  note is returned instead.
+* Model responses are returned as generated.
 """
 
 from __future__ import annotations
@@ -19,7 +17,7 @@ from __future__ import annotations
 import os
 
 from .config import GEMINI_API_KEY, GEMINI_MODEL
-from .explain import rule_based, validate_answer
+from .explain import rule_based
 
 
 def _aggregate_facts(question: str, analysis: dict) -> dict:
@@ -94,16 +92,6 @@ def explain_with_optional_model(question: str, analysis: dict) -> dict:
     if not text:
         result = rule_based(question, analysis)
         result["note"] = "Gemini returned an empty answer. Showing the rule-based analyst."
-        return result
-
-    rejected = validate_answer(text, analysis)
-    if rejected:
-        result = rule_based(question, analysis)
-        result["rejected_claims"] = rejected
-        result["note"] = (
-            "The model returned claims that are not supported by the calculated facts "
-            f"({', '.join(rejected[:5])}). Showing the rule-based analyst instead."
-        )
         return result
 
     return {

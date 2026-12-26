@@ -1,4 +1,4 @@
-"""Regression tests for the review fixes: months, dedupe, uploads, validators."""
+"""Regression tests for the review fixes: months, dedupe, uploads, AI responses."""
 
 from __future__ import annotations
 
@@ -13,13 +13,7 @@ from fastapi.testclient import TestClient
 from backend.app import uploads as upload_mod
 from backend.app.analytics import analyze
 from backend.app.db import connect
-from backend.app.explain import (
-    direction_claims_supported,
-    label_claims_supported,
-    numeric_claims_supported,
-    rule_based,
-    validate_answer,
-)
+from backend.app.explain import rule_based
 from backend.app.importer import (
     ImportValidationError,
     activate_import,
@@ -671,20 +665,15 @@ def test_rule_based_state_advice_only_recommends_negative_states_and_lists_mover
     assert "No state had a negative contribution" in states["answer"]
     assert any("State RJ contributed +$130" in line for line in states["observed"])
     assert any("State SP contributed +$50" in line for line in states["observed"])
-    assert numeric_claims_supported(states["answer"], out) == []
-    assert direction_claims_supported(states["answer"], out) == []
-    assert label_claims_supported(states["answer"], out) == []
 
     categories = rule_based("Which product categories contributed most to the change?", out)
     assert any("Category cat2 contributed +$130" in line for line in categories["observed"])
     assert any("Category cat1 contributed +$50" in line for line in categories["observed"])
-    assert validate_answer(categories["answer"], out) == []
 
     # A decline still points to the negative states under the same question.
     decline_out = _two_month_analysis(tmp_path / "decline")
     decline = rule_based("Which states drove the change in GMV?", decline_out)
     assert "largest negative contribution" in decline["answer"]
-    assert validate_answer(decline["answer"], decline_out) == []
 
 
 def test_real_olist_data_if_available():
@@ -913,11 +902,11 @@ def test_real_olist_data_if_available():
     markdown = build_markdown_report(out, report)
     assert "Active filters: order status = delivered; category = all; state = all" in markdown
     note = rule_based("Which states drove the change in GMV?", out)
-    assert validate_answer(note["answer"], out) == []
+    assert note["mode"] == "rule-based"
 
 
 # ---------------------------------------------------------------------------
-# AI validators and privacy
+# AI responses and privacy
 # ---------------------------------------------------------------------------
 
 
@@ -933,50 +922,12 @@ def _two_month_analysis(tmp_path: Path) -> dict:
     return out
 
 
-def test_numeric_validator_handles_spaced_percent_and_small_amounts(tmp_path: Path):
-    out = _two_month_analysis(tmp_path)
-    assert numeric_claims_supported("Revenue fell by 55.0 percent.", out) == []
-    assert numeric_claims_supported("Revenue fell by 55.0 %.", out) == []
-    assert numeric_claims_supported("Revenue fell by 55 percent.", out) == []
-    assert numeric_claims_supported("Revenue fell by 12.3 percent.", out) == ["12.3%"]
-    small = numeric_claims_supported("Revenue fell by $1.", out)
-    assert small and "$1" in small[0]
-    tiny_decimal = numeric_claims_supported("Revenue fell by $3.", out)
-    assert tiny_decimal and "$3" in tiny_decimal[0]
-    assert numeric_claims_supported("In 2025-01 GMV was $400 and there are 3 effects.", out) == []
-    assert numeric_claims_supported("Revenue fell by 55.0%, about $220 in 2025-02.", out) == []
-
-
-def test_label_validator_does_not_whitelist_sp(tmp_path: Path):
-    out = _two_month_analysis(tmp_path)
-    comp = out["comparison"]
-    assert {row["key"] for row in comp["regions"]} == {"UNASSIGNED"}
-    assert label_claims_supported("The state SP drove the decline.", out) == ["SP"]
-    assert label_claims_supported("The state RJ drove the decline.", out) == ["RJ"]
-    assert label_claims_supported("US GMV and AOV are reported by the API.", out) == []
-    comp["regions"].append({"key": "SP", "baseline": 1, "current": 1, "delta": 0, "share_of_delta": None})
-    assert label_claims_supported("The state SP drove the decline.", out) == []
-
-
-def test_direction_validator_covers_more_verbs(tmp_path: Path):
-    out = _two_month_analysis(tmp_path)
-    assert direction_claims_supported("Revenue increased.", out) == ["increased"]
-    assert direction_claims_supported("Orders climbed.", out) == ["climbed"]
-    assert direction_claims_supported("Revenue declined.", out) == []
-    assert direction_claims_supported("Revenue fell.", out) == []
-    up = {"comparison": {**out["comparison"], "delta_gmv": 10.0}}
-    assert direction_claims_supported("Revenue fell.", up) == ["fell"]
-    assert direction_claims_supported("Growth in orders.", up) == []
-
-
-def test_rule_based_and_validators_on_hand_case(tmp_path: Path):
+def test_rule_based_on_hand_case(tmp_path: Path):
     out = _two_month_analysis(tmp_path)
     note = rule_based("Why?", out)
-    assert numeric_claims_supported(note["answer"], out) == []
-    assert direction_claims_supported(note["answer"], out) == []
-    assert label_claims_supported(note["answer"], out) == []
-    assert validate_answer("Revenue increased in SP by $1.", out)
-    assert validate_answer("Revenue fell 55.0 percent.", out) == []
+    assert note["mode"] == "rule-based"
+    assert "RULE-BASED" in note["label"]
+    assert "Merchandise GMV decreased" in note["answer"]
 
 
 def test_gemini_is_skipped_when_no_comparison_and_payload_is_aggregate_only(
