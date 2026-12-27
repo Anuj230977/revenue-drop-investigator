@@ -230,7 +230,11 @@ def get_months(statuses: str = "delivered", category: str = "all", state: str = 
 
 @app.post("/api/explain")
 def post_explain(body: ExplainRequest) -> dict[str, Any]:
-    """User-initiated explanation. Uses Groq when configured, rule-based otherwise."""
+    """User-initiated explanation.
+
+    A ``rule:`` request runs the deterministic rule-based analyst; other
+    requests go to Groq. There is no silent fallback between the two.
+    """
     import_id = _require_import()
     result = analyze(
         import_id, body.baseline_month, body.current_month, body.statuses, body.category, body.state

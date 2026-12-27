@@ -1160,6 +1160,104 @@ def test_groq_incomplete_month_warning_is_in_system_prompt(monkeypatch):
     assert "Do not invent" in system_prompt
 
 
+def test_groq_system_prompt_requires_structured_markdown_report(monkeypatch):
+    """The sent prompt requires all six report sections and concise formatting."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    from backend.app import groq_client
+
+    analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+    captured = {}
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after capture")
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+            self.chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    prompt = captured["messages"][0]["content"]
+    headings = [
+        "## Executive Summary",
+        "## Observed Data",
+        "## Main Contributors",
+        "## Possible Explanations",
+        "## Recommended Investigation",
+        "## Data Limitations",
+    ]
+    positions = [prompt.index(heading) for heading in headings]
+    assert positions == sorted(positions)
+    assert "Markdown" in prompt
+    assert "short paragraphs or bullet points" in prompt
+    assert "avoid long paragraphs and repetition" in prompt
+    assert "omit generic disclaimers" in prompt
+    assert "without escaping them" in prompt
+    assert "Never include customer ids, order ids, or raw rows" in prompt
+
+
+def test_groq_structured_markdown_answer_is_returned_as_generated(monkeypatch):
+    """Structured Markdown responses pass through unchanged with the AI label."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+            "delta_gmv": -20.0,
+            "delta_pct": -0.2,
+            "baseline_orders": 10,
+            "current_orders": 8,
+            "delta_orders": -2,
+            "baseline_aov": 10.0,
+            "current_aov": 10.0,
+            "delta_aov": 0.0,
+            "baseline_shipping": 5.0,
+            "current_shipping": 4.0,
+            "delta_shipping": -1.0,
+            "volume_effect": -15.0,
+            "ticket_effect": -5.0,
+            "reconciles": True,
+            "categories": [
+                {"key": "electronics", "baseline": 60.0, "current": 40.0, "delta": -20.0, "share_of_delta": 1.0}
+            ],
+            "regions": [
+                {"key": "SP", "baseline": 50.0, "current": 30.0, "delta": -20.0, "share_of_delta": 1.0}
+            ],
+        },
+    }
+    content = (
+        "## Executive Summary\n"
+        "- Merchandise GMV fell from 100.0 to 80.0 between 2025-04 and 2025-05.\n\n"
+        "## Observed Data\n"
+        "- Orders went from 10 to 8; AOV stayed at 10.0.\n\n"
+        "## Main Contributors\n"
+        "- Electronics contributed -20.0 and SP contributed -20.0.\n\n"
+        "## Possible Explanations\n"
+        "- Fewer orders is one pattern to investigate.\n\n"
+        "## Recommended Investigation\n"
+        "- Check assortment and delivery performance for electronics in SP.\n\n"
+        "## Data Limitations\n"
+        "- Both months are complete; payment reconciliation is not used in GMV."
+    )
+    groq_client = _fake_groq_answer(monkeypatch, content)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "groq"
+    assert answer["answer"] == content
+    assert answer["error"] is None
+    assert answer["label"].startswith("AI-GENERATED (Groq")
+    assert "rejected_claims" not in answer
+
+
 def test_groq_413_tpm_error_is_clear_and_sanitized(monkeypatch):
     """HTTP 413 TPM rejections produce a clear message without provider internals."""
     monkeypatch.setenv("GROQ_API_KEY", "test-secret-key-do-not-expose")

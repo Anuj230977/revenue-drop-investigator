@@ -12,6 +12,8 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { MarkdownReport } from "@/components/markdown-report";
+import { topSlicesByCurrent } from "@/lib/revenue/dashboard";
 import {
   activateImport,
   askAnalyst,
@@ -37,10 +39,19 @@ import {
 
 export const Route = createFileRoute("/")({ component: Home });
 
-type Tab = "overview" | "revenue" | "categories" | "regions" | "analyst" | "quality" | "exports";
+type Tab =
+  | "overview"
+  | "dashboard"
+  | "revenue"
+  | "categories"
+  | "regions"
+  | "analyst"
+  | "quality"
+  | "exports";
 
 const TABS: [Tab, string][] = [
   ["overview", "Overview"],
+  ["dashboard", "Dashboard"],
   ["revenue", "Revenue"],
   ["categories", "Categories"],
   ["regions", "Regions"],
@@ -233,7 +244,7 @@ export function Home() {
         <section className="grid gap-3 rounded-md border border-line bg-surface p-4 sm:grid-cols-2 lg:grid-cols-5">
           <Field label="Baseline month">
             <select
-              className="h-11 rounded-md border border-line bg-bg px-2 text-sm"
+              className="h-11 w-full min-w-0 rounded-md border border-line bg-bg px-2 text-sm"
               value={baseline ?? comparison?.baseline_month ?? ""}
               onChange={(e) => {
                 monthsPinned.current = true;
@@ -250,7 +261,7 @@ export function Home() {
           </Field>
           <Field label="Comparison month">
             <select
-              className="h-11 rounded-md border border-line bg-bg px-2 text-sm"
+              className="h-11 w-full min-w-0 rounded-md border border-line bg-bg px-2 text-sm"
               value={current ?? comparison?.current_month ?? ""}
               onChange={(e) => {
                 monthsPinned.current = true;
@@ -267,7 +278,7 @@ export function Home() {
           </Field>
           <Field label="Category">
             <select
-              className="h-11 rounded-md border border-line bg-bg px-2 text-sm"
+              className="h-11 w-full min-w-0 rounded-md border border-line bg-bg px-2 text-sm"
               value={category}
               onChange={(e) => {
                 setCategory(e.target.value);
@@ -283,7 +294,7 @@ export function Home() {
           </Field>
           <Field label="State">
             <select
-              className="h-11 rounded-md border border-line bg-bg px-2 text-sm"
+              className="h-11 w-full min-w-0 rounded-md border border-line bg-bg px-2 text-sm"
               value={stateName}
               onChange={(e) => {
                 setStateName(e.target.value);
@@ -299,7 +310,7 @@ export function Home() {
           </Field>
           <Field label="Order status">
             <select
-              className="h-11 rounded-md border border-line bg-bg px-2 text-sm"
+              className="h-11 w-full min-w-0 rounded-md border border-line bg-bg px-2 text-sm"
               value={status}
               onChange={(e) => {
                 setStatus(e.target.value);
@@ -329,12 +340,13 @@ export function Home() {
           </p>
         ) : null}
 
-        {!loading && analysis && !comparison ? (
+        {!loading && analysis && !comparison && tab !== "dashboard" ? (
           <p className="rounded-md border border-line bg-surface p-4 text-sm text-muted">
             {analysis.error ?? "Not enough complete months to compare."}
           </p>
         ) : null}
 
+        {tab === "dashboard" && analysis ? <Dashboard analysis={analysis} loading={loading} /> : null}
         {comparison && tab === "overview" ? <Overview analysis={analysis!} /> : null}
         {comparison && tab === "revenue" ? <RevenueView comparison={comparison} months={analysis!.months} /> : null}
         {comparison && tab === "categories" ? <CategoriesView comparison={comparison} /> : null}
@@ -465,7 +477,7 @@ export function Home() {
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <label className="flex flex-col gap-1 text-xs font-medium text-muted">
+    <label className="flex min-w-0 flex-col gap-1 text-xs font-medium text-muted">
       {label}
       {children}
     </label>
@@ -565,6 +577,239 @@ function Overview({ analysis }: { analysis: Analysis }) {
         </div>
       </Panel>
     </>
+  );
+}
+
+const DASHBOARD_SLICE_LIMIT = 10;
+
+function compactMoneyTick(value: number): string {
+  if (!Number.isFinite(value)) return "";
+  if (Math.abs(value) >= 1000) return `$${Math.round(value / 1000)}k`;
+  return `$${Math.round(value)}`;
+}
+
+function shortSliceLabel(value: string): string {
+  return value.length > 18 ? `${value.slice(0, 17)}…` : value;
+}
+
+function TrendChart({
+  title,
+  hint,
+  months,
+  dataKey,
+  valueLabel,
+  formatValue,
+  yTickFormatter,
+}: {
+  title: string;
+  hint: string;
+  months: Analysis["months"];
+  dataKey: "gmv" | "orders" | "aov" | "shipping";
+  valueLabel: string;
+  formatValue: (value: number) => string;
+  yTickFormatter: (value: number) => string;
+}) {
+  const data = months.map((m) => ({ month: m.month, value: m[dataKey] }));
+  return (
+    <Panel title={title} hint={hint}>
+      {data.length ? (
+        <div className="h-64 w-full min-w-0">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={data} margin={{ left: 8, right: 16 }}>
+              <CartesianGrid stroke="#e3d9cc" vertical={false} />
+              <XAxis dataKey="month" tick={{ fill: "#6f675e", fontSize: 11 }} />
+              <YAxis
+                tick={{ fill: "#6f675e", fontSize: 11 }}
+                width={64}
+                tickFormatter={(v) => yTickFormatter(Number(v))}
+              />
+              <Tooltip formatter={(value) => [formatValue(Number(value)), valueLabel]} />
+              <Line type="monotone" dataKey="value" stroke="#0f5c56" strokeWidth={2} dot={{ r: 3 }} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      ) : (
+        <p className="text-sm text-muted">No monthly data is available for the current filters.</p>
+      )}
+    </Panel>
+  );
+}
+
+function ContributionChart({
+  title,
+  hint,
+  rows,
+  currentMonth,
+  emptyText,
+}: {
+  title: string;
+  hint: string;
+  rows: Slice[];
+  currentMonth: string;
+  emptyText: string;
+}) {
+  const data = topSlicesByCurrent(rows, DASHBOARD_SLICE_LIMIT).map((row) => ({
+    name: row.key,
+    gmv: row.current,
+  }));
+  return (
+    <Panel title={title} hint={hint}>
+      {data.length ? (
+        <>
+          <div className="h-72 w-full min-w-0">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data} layout="vertical" margin={{ left: 8, right: 24 }}>
+                <CartesianGrid stroke="#e3d9cc" horizontal={false} />
+                <XAxis
+                  type="number"
+                  tick={{ fill: "#6f675e", fontSize: 11 }}
+                  tickFormatter={(v) => compactMoneyTick(Number(v))}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="name"
+                  width={126}
+                  tick={{ fill: "#1c1915", fontSize: 11 }}
+                  tickFormatter={(value) => shortSliceLabel(String(value))}
+                />
+                <Tooltip formatter={(value) => money(Number(value))} />
+                <Bar dataKey="gmv" fill="#0f5c56" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+          <p className="text-xs text-muted">
+            Shows {data.length} of {rows.length} by {currentMonth} GMV. Values come from the analysis API; a
+            contribution is not proof of cause.
+          </p>
+        </>
+      ) : (
+        <p className="text-sm text-muted">{emptyText}</p>
+      )}
+    </Panel>
+  );
+}
+
+function Dashboard({ analysis, loading }: { analysis: Analysis; loading: boolean }) {
+  const c = analysis.comparison;
+  const months = analysis.months;
+  return (
+    <div className="flex flex-col gap-4">
+      {loading ? (
+        <p role="status" className="rounded-md border border-line bg-surface px-4 py-2 text-xs text-muted">
+          Refreshing dashboard…
+        </p>
+      ) : null}
+
+      {c ? (
+        <section aria-label="Dashboard KPIs" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <Kpi label="Merchandise GMV" value={money(c.current_gmv)} hint={`${c.current_month}, freight excluded`} />
+          <Kpi
+            label="GMV change"
+            value={signedMoney(c.delta_gmv)}
+            hint={`${pct(c.delta_pct)} vs ${c.baseline_month}`}
+            tone={c.delta_gmv < 0 ? "down" : c.delta_gmv > 0 ? "up" : undefined}
+          />
+          <Kpi
+            label="Total orders"
+            value={c.current_orders.toLocaleString("en-US")}
+            hint={`${c.delta_orders >= 0 ? "+" : "−"}${Math.abs(c.delta_orders)} vs ${c.baseline_month}`}
+          />
+          <Kpi
+            label="Average order value"
+            value={money(c.current_aov)}
+            hint={`${signedMoney(c.delta_aov)} vs ${c.baseline_month}`}
+          />
+          <Kpi
+            label="Shipping (separate)"
+            value={money(c.current_shipping)}
+            hint={`${signedMoney(c.delta_shipping)} vs ${c.baseline_month}`}
+          />
+        </section>
+      ) : (
+        <Panel title="Dashboard comparison" hint="KPIs and contribution charts need two complete months.">
+          <p className="text-sm text-muted">
+            {analysis.error ??
+              "Not enough complete months are available for the current filters. Monthly trends below still use the active filters."}
+          </p>
+        </Panel>
+      )}
+
+      {months.length === 0 ? (
+        <Panel title="Dashboard trends" hint="Monthly GMV, orders, AOV and shipping use the active filters.">
+          <p className="text-sm text-muted">No monthly data is available for the current filters.</p>
+        </Panel>
+      ) : (
+        <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+          <div className="min-w-0">
+            <TrendChart
+              title="Monthly GMV trend"
+              hint="Monthly merchandise GMV for the active filters. Incomplete calendar months stay visible but are never compared."
+              months={months}
+              dataKey="gmv"
+              valueLabel="GMV"
+              formatValue={money}
+              yTickFormatter={compactMoneyTick}
+            />
+          </div>
+          <div className="min-w-0">
+            <TrendChart
+              title="Monthly orders trend"
+              hint="Monthly distinct orders for the active filters."
+              months={months}
+              dataKey="orders"
+              valueLabel="Orders"
+              formatValue={(value) => Math.round(value).toLocaleString("en-US")}
+              yTickFormatter={(value) => Number(value).toLocaleString("en-US")}
+            />
+          </div>
+          <div className="min-w-0">
+            <TrendChart
+              title="Monthly AOV trend"
+              hint="Monthly average order value (GMV ÷ orders) returned by the API for the active filters."
+              months={months}
+              dataKey="aov"
+              valueLabel="AOV"
+              formatValue={money}
+              yTickFormatter={compactMoneyTick}
+            />
+          </div>
+          <div className="min-w-0">
+            <TrendChart
+              title="Monthly shipping trend"
+              hint="Monthly freight on the same line items, reported separately from merchandise GMV."
+              months={months}
+              dataKey="shipping"
+              valueLabel="Shipping"
+              formatValue={money}
+              yTickFormatter={compactMoneyTick}
+            />
+          </div>
+        </div>
+      )}
+
+      {c ? (
+        <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+          <div className="min-w-0">
+            <ContributionChart
+              title="Category GMV contribution"
+              hint="Current-month GMV by category, showing up to the 10 largest categories in the API response."
+              rows={c.categories}
+              currentMonth={c.current_month}
+              emptyText="No category contribution data is available for this comparison."
+            />
+          </div>
+          <div className="min-w-0">
+            <ContributionChart
+              title="State GMV contribution"
+              hint="Current-month GMV by customer state, showing up to the 10 largest states in the API response."
+              rows={c.regions}
+              currentMonth={c.current_month}
+              emptyText="No state contribution data is available for this comparison."
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -849,7 +1094,7 @@ function AnalystView({
           {answer.error ? (
             <p className="text-sm text-down">{answer.error}</p>
           ) : answer.answer ? (
-            <p>{answer.answer}</p>
+            <MarkdownReport text={answer.answer} />
           ) : null}
           {answer.observed?.length ? (
             <>
