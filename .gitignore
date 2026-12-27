@@ -3,6 +3,12 @@
 .env.*
 !.env.example
 
+# --- Local-only diagnostics and cleanup scripts -----------------------------
+# Exact root-level files; keep local, never commit.
+/diag_groq.py
+/diag_groq2.py
+/replace-secret.ps1
+
 # --- Python ------------------------------------------------------------------
 .venv/
 backend/.venv/
