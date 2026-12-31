@@ -1,8 +1,30 @@
 {
-  "name": "app-builder-workspace",
+  "name": "revenue-drop-investigator",
+  "version": "1.0.0",
   "private": true,
   "sideEffects": false,
   "type": "module",
+  "description": "AI-powered e-commerce revenue analytics and revenue-drop investigation platform built with Python, FastAPI, React and DuckDB.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Anuj230977/revenue-drop-investigator.git"
+  },
+  "homepage": "https://github.com/Anuj230977/revenue-drop-investigator",
+  "bugs": {
+    "url": "https://github.com/Anuj230977/revenue-drop-investigator/issues"
+  },
+  "keywords": [
+    "revenue-analytics",
+    "ecommerce",
+    "fastapi",
+    "react",
+    "duckdb",
+    "pandas",
+    "groq",
+    "ai-analyst",
+    "revenue-decomposition",
+    "olist"
+  ],
   "overrides": {
     "nf3": "0.3.17"
   },
