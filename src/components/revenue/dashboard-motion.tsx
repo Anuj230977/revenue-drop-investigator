@@ -123,8 +123,9 @@ export type DashboardAnchorSection = {
 };
 
 /**
- * Wide-screen section rail: icons by default, labels expand on hover/focus,
- * and the active pill follows the section currently under the reading line.
+ * Wide-screen section rail: fixed-width icon buttons whose labels fade in as a
+ * tooltip on hover/focus without shifting the rail, and the active pill follows
+ * the section currently under the reading line.
  */
 export function DashboardAnchorRail({
   sections,
@@ -187,20 +188,20 @@ export function DashboardAnchorRail({
               aria-label={section.label}
               aria-current={isActive ? "location" : undefined}
               title={section.label}
-              className="group flex h-9 items-center justify-end rounded-full"
+              className="group relative flex h-9 w-8 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
             >
               <span
-                className={`max-w-0 overflow-hidden text-[10px] font-semibold tracking-[0.08em] whitespace-nowrap uppercase opacity-0 transition-all duration-300 group-hover:max-w-[150px] group-hover:pl-3 group-hover:opacity-100 group-focus-visible:max-w-[150px] group-focus-visible:pl-3 group-focus-visible:opacity-100 ${
+                className={`pointer-events-none absolute top-1/2 right-full mr-2 -translate-y-1/2 rounded-md border border-line bg-surface px-2 py-1 text-[10px] font-semibold tracking-[0.08em] whitespace-nowrap uppercase opacity-0 shadow-card transition-opacity duration-200 group-hover:text-accent group-hover:opacity-100 group-focus-visible:text-accent group-focus-visible:opacity-100 motion-reduce:transition-none ${
                   isActive ? "text-accent-strong" : "text-muted"
                 }`}
               >
                 {section.label}
               </span>
               <span
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors duration-200 ${
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors duration-200 motion-reduce:transition-none ${
                   isActive
                     ? "bg-sidebar text-[#8fe0ce]"
-                    : "text-muted group-hover:bg-bg group-hover:text-ink"
+                    : "text-muted group-hover:bg-bg group-hover:text-ink group-focus-visible:bg-bg group-focus-visible:text-ink"
                 }`}
               >
                 <Icon className="h-4 w-4" strokeWidth={1.8} />
