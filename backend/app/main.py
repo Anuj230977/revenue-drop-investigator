@@ -22,7 +22,11 @@ from .analytics import analyze, category_analysis, region_analysis
 from .config import CORS_ORIGINS, DATA_DIR, GROQ_API_KEY, GROQ_MODEL, HOST, PORT, ROOT
 from .db import connect, lock
 from .explain import rule_based
-from .groq_client import explain_with_groq, is_configured as groq_is_configured
+from .groq_client import (
+    GROQ_MAX_COMPLETION_TOKENS,
+    explain_with_groq,
+    is_configured as groq_is_configured,
+)
 from .importer import (
     ImportValidationError,
     activate_import,
@@ -260,6 +264,7 @@ def groq_status() -> dict[str, Any]:
     return {
         "configured": bool(api_key),
         "model": model or None,
+        "max_completion_tokens": GROQ_MAX_COMPLETION_TOKENS,
     }
 
 

@@ -23,6 +23,14 @@ import {
   Upload,
 } from "lucide-react";
 import { MarkdownReport } from "@/components/markdown-report";
+import {
+  answerNotice,
+  estimateQuestionTokens,
+  isTruncatedAnswer,
+  totalTokensLabel,
+  usageMetadataMissing,
+  usageRows,
+} from "@/lib/revenue/analyst";
 import { useReducedMotion } from "@/lib/use-reduced-motion";
 import {
   money,
@@ -305,6 +313,7 @@ const QUESTIONS = [
 function answerBadgeClass(answer: ExplainResult): string {
   if (answer.mode === "rule-based") return "border-accent/20 bg-accent-soft text-accent";
   if (answer.mode === "error") return "border-down/20 bg-down-soft text-down";
+  if (isTruncatedAnswer(answer)) return "border-warn/25 bg-warn-soft text-warn";
   return "border-[#c8dde6] bg-[#eef5f8] text-[#24546b]";
 }
 
@@ -338,6 +347,11 @@ export function AnalystView({
   onAskRule: () => Promise<void>;
 }) {
   const aiDisabled = disabled || asking || groqConfigured === false;
+  const questionTokens = estimateQuestionTokens(question);
+  const notice = answer ? answerNotice(answer) : null;
+  const rows = answer ? usageRows(answer) : [];
+  const truncated = answer ? isTruncatedAnswer(answer) : false;
+  const missingUsage = answer ? usageMetadataMissing(answer) : false;
   const scope = comparison
     ? [
         { label: "Period", value: `${comparison.baseline_month} → ${comparison.current_month}` },
@@ -404,6 +418,13 @@ export function AnalystView({
             placeholder="Ask why revenue or GMV changed in the active comparison…"
           />
         </label>
+        {question.trim() ? (
+          <p className="text-[11px] leading-5 text-muted" data-testid="question-token-estimate">
+            Approximate question size: <span className="font-medium text-ink">{totalTokensLabel(questionTokens)}</span>{" "}
+            (local character estimate, no API call). This estimates your typed question only; the final Groq prompt also
+            includes the system instructions and the aggregated analytics context. Actual usage appears with the response.
+          </p>
+        ) : null}
 
         <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
           <button
@@ -457,7 +478,7 @@ export function AnalystView({
             >
               {answer.mode === "rule-based" ? (
                 <ShieldCheck className="h-3 w-3 shrink-0" />
-              ) : answer.mode === "error" ? (
+              ) : answer.mode === "error" || truncated ? (
                 <AlertTriangle className="h-3 w-3 shrink-0" />
               ) : (
                 <Sparkles className="h-3 w-3 shrink-0" />
@@ -508,18 +529,73 @@ export function AnalystView({
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            {answer.error ? (
+            {notice ? (
               <div
-                role="alert"
-                className="flex items-start gap-3 rounded-xl border border-down/20 bg-down-soft p-4 text-sm leading-6 text-down"
+                role={notice.tone === "error" ? "alert" : "status"}
+                className={`flex items-start gap-3 rounded-xl border p-4 text-sm leading-6 ${
+                  notice.tone === "error"
+                    ? "border-down/20 bg-down-soft text-down"
+                    : "border-warn/25 bg-warn-soft text-warn"
+                }`}
               >
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <p>{answer.error}</p>
+                <p>{notice.text}</p>
               </div>
             ) : null}
 
+            {rows.length ? (
+              <section
+                aria-label="Groq token usage"
+                data-testid="groq-usage"
+                className="rounded-xl border border-line bg-surface-soft p-3.5 sm:p-4"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                  <h3 className="text-[11px] font-semibold tracking-[0.12em] text-muted uppercase">
+                    Groq token usage
+                  </h3>
+                  <span className="text-[10px] font-medium tracking-wide text-muted uppercase">
+                    Actual, not estimated
+                  </span>
+                </div>
+                {missingUsage ? (
+                  <p className="mt-2 text-xs leading-5 text-muted" data-testid="groq-usage-missing">
+                    Groq did not return token usage metadata for this response. Counts are shown as “Not reported”
+                    rather than estimated; the question-size estimate above is separate and approximate.
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs leading-5 text-muted">
+                    Token counts reported by Groq for this request. The question-size estimate above is separate and
+                    approximate.
+                  </p>
+                )}
+                <dl className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {rows.map((row) => (
+                    <div key={row.label} className="min-w-0 rounded-lg border border-line/70 bg-surface px-2.5 py-2">
+                      <dt className="text-[10px] leading-4 font-medium tracking-wide text-muted uppercase">
+                        {row.label}
+                      </dt>
+                      <dd className="mt-0.5 text-sm font-semibold break-words text-ink tabular-nums">{row.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <p className="mt-2.5 text-[11px] leading-5 text-muted">
+                  Remaining completion budget = configured max completion tokens minus actual output tokens for this
+                  reply. It is not remaining context-window capacity.
+                </p>
+              </section>
+            ) : null}
+
             {answer.answer ? (
-              <div className="rounded-xl border border-line bg-surface-soft p-4 sm:p-5">
+              <div
+                className={`rounded-xl border bg-surface-soft p-4 sm:p-5 ${
+                  truncated ? "border-warn/30" : "border-line"
+                }`}
+              >
+                {truncated ? (
+                  <p className="mb-3 text-[11px] font-semibold tracking-[0.12em] text-warn uppercase">
+                    Partial report — truncated, may be incomplete
+                  </p>
+                ) : null}
                 <MarkdownReport text={answer.answer} />
               </div>
             ) : null}

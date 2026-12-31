@@ -111,11 +111,24 @@ export type ImportResult = {
   issues: QualityIssue[];
 };
 
+export type ExplainUsage = {
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  remaining_completion_tokens: number | null;
+};
+
 export type ExplainResult = {
   mode: string;
   label: string;
   answer: string | null;
   error: string | null;
+  warning?: string | null;
+  truncated?: boolean;
+  truncation_reason?: string | null;
+  usage?: ExplainUsage | null;
+  model?: string | null;
+  max_completion_tokens?: number | null;
   observed?: string[];
   possible_explanations?: string[];
   limitations?: string[];
@@ -201,7 +214,11 @@ export async function fetchHealth(): Promise<{ ok: boolean; dataset_loaded: bool
   return parse(await request("/api/health"));
 }
 
-export async function fetchGroqStatus(): Promise<{ configured: boolean; model: string | null }> {
+export async function fetchGroqStatus(): Promise<{
+  configured: boolean;
+  model: string | null;
+  max_completion_tokens?: number | null;
+}> {
   return parse(await request("/api/groq/status"));
 }
 

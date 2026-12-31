@@ -71,6 +71,29 @@ HOST = os.environ.get("BACKEND_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PORT = _env_int("BACKEND_PORT", 8000)
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip()
+# Default model when GROQ_MODEL is unset/empty. Verified against official Groq
+# docs (https://console.groq.com/docs/models):
+#   - llama-3.1-8b-instant: context 131,072, max output 131,072
+#   - openai/gpt-oss-120b:  context 131,072, max output 65,536
+# The completion cap is centralised here. 8,192 tokens is verified supported by
+# both models (well below the smaller 65,536 max-output limit), leaves ample
+# context for the system prompt and aggregate analytics facts (roughly a few
+# thousand tokens), and gives reasoning models about 5x the previous 1,536 cap.
+DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+# Verified against official Groq model pages (checked 2026-12-31). Only models
+# listed here have verified limits; GROQ_MAX_COMPLETION_TOKENS stays below the
+# smallest listed max output so any supported override remains valid.
+GROQ_VERIFIED_MODEL_LIMITS = {
+    "llama-3.1-8b-instant": {
+        "context_window_tokens": 131_072,
+        "max_completion_tokens": 131_072,
+    },
+    "openai/gpt-oss-120b": {
+        "context_window_tokens": 131_072,
+        "max_completion_tokens": 65_536,
+    },
+}
+GROQ_MAX_COMPLETION_TOKENS = 8192
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
 ALLOWED_EXT = {".csv"}

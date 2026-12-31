@@ -19,12 +19,23 @@ import os
 import re
 from typing import Any
 
-from .config import GROQ_API_KEY, GROQ_MODEL
+from .config import (
+    DEFAULT_GROQ_MODEL,
+    GROQ_API_KEY,
+    GROQ_MAX_COMPLETION_TOKENS,
+    GROQ_MODEL,
+)
 
-# Keep the single-request completion budget bounded so Groq's free-tier TPM
-# accounting cannot be inflated by an open-ended completion request. 1536
-# leaves room for the reasoning model's hidden reasoning plus the short answer.
-GROQ_MAX_COMPLETION_TOKENS = 1536
+# Completion-token cap and model limits live in config.py so the request,
+# response metadata and documentation share one source of truth. 8192 tokens is
+# verified supported by both the default model (llama-3.1-8b-instant, max
+# output 131,072) and openai/gpt-oss-120b (max output 65,536), and leaves ample
+# room in the 131,072-token context window for the prompt and aggregate facts.
+__all__ = [
+    "GROQ_MAX_COMPLETION_TOKENS",
+    "explain_with_groq",
+    "is_configured",
+]
 
 _SYSTEM_PROMPT = (
     "You are an analytical assistant. Answer ONLY from the "
@@ -62,6 +73,58 @@ _TPM_LIMIT_RE = re.compile(
     r"Limit\s+([\d,]+),\s*Requested\s+([\d,]+)",
     re.IGNORECASE,
 )
+
+_CONTEXT_LIMIT_RE = re.compile(
+    r"context[ _-]?length|context window|maximum context|too many tokens|"
+    r"reduce the length of the messages|exceeds the model'?s? maximum",
+    re.IGNORECASE,
+)
+
+_TRUNCATION_FINISH_REASONS = {"length", "max_tokens", "max_completion_tokens"}
+
+
+def _coerce_token_count(value: Any) -> int | None:
+    """Return a non-negative integer token count, or None for missing/invalid."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _usage_field(usage: Any, key: str) -> Any:
+    if isinstance(usage, dict):
+        return usage.get(key)
+    return getattr(usage, key, None)
+
+
+def _extract_usage(response: Any) -> dict[str, int | None] | None:
+    """Extract actual Groq usage metadata without inventing missing values.
+
+    Returns ``None`` when the response has no usable usage metadata. Prompt and
+    completion tokens are only derived when both are present and Groq omitted
+    the total; remaining completion budget is the configured completion cap
+    minus actual completion tokens (never remaining context-window capacity).
+    """
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    prompt_tokens = _coerce_token_count(_usage_field(usage, "prompt_tokens"))
+    completion_tokens = _coerce_token_count(_usage_field(usage, "completion_tokens"))
+    total_tokens = _coerce_token_count(_usage_field(usage, "total_tokens"))
+    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+        return None
+    if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
+        total_tokens = prompt_tokens + completion_tokens
+    remaining_completion_tokens = None
+    if completion_tokens is not None:
+        remaining_completion_tokens = max(0, GROQ_MAX_COMPLETION_TOKENS - completion_tokens)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "remaining_completion_tokens": remaining_completion_tokens,
+    }
 
 
 def _get_groq_client():
@@ -191,8 +254,28 @@ def _groq_error_message(exc: Exception) -> str:
             "Groq rate limit exceeded (HTTP 413): the request exceeds the model's "
             "tokens per minute (TPM) budget. Wait about a minute and try again."
         )
+    if "context_length_exceeded" in lowered or (
+        status in (400, None) and _CONTEXT_LIMIT_RE.search(detail)
+    ):
+        suffix = f" (HTTP {status})" if status else ""
+        return (
+            f"Groq rejected the request because the prompt and analytics context exceed the "
+            f"model's context window{suffix}. Reduce the question length or narrow the filters, "
+            "then try again."
+        )
+    if status in (401, 403):
+        return (
+            f"Groq authentication failed (HTTP {status}). Check GROQ_API_KEY on the backend."
+        )
     if status == 413:
         return "Groq rejected the request as too large (HTTP 413)."
+    if status == 429:
+        return "Groq rate limit exceeded (HTTP 429). Wait about a minute and try again."
+    if status == 404:
+        return (
+            "Groq rejected the request because the configured model is unavailable (HTTP 404). "
+            "Check GROQ_MODEL on the backend."
+        )
     return f"Groq request failed ({type(exc).__name__})."
 
 
@@ -206,36 +289,59 @@ def is_configured() -> bool:
     return bool(os.environ.get("GROQ_API_KEY", GROQ_API_KEY).strip())
 
 
+def _groq_result(
+    question: str,
+    *,
+    mode: str = "error",
+    label: str = "AI-GENERATED (Groq)",
+    answer: str | None = None,
+    error: str | None = None,
+    warning: str | None = None,
+    usage: dict[str, int | None] | None = None,
+    truncated: bool = False,
+    truncation_reason: str | None = None,
+    model: str | None = None,
+) -> dict:
+    return {
+        "mode": mode,
+        "label": label,
+        "answer": answer,
+        "question": question,
+        "facts_used": ["aggregates_only"] if mode in ("groq", "truncated") else [],
+        "error": error,
+        "warning": warning,
+        "truncated": truncated,
+        "truncation_reason": truncation_reason,
+        "usage": usage,
+        "model": model,
+        "max_completion_tokens": GROQ_MAX_COMPLETION_TOKENS,
+    }
+
+
 def explain_with_groq(question: str, analysis: dict) -> dict:
     """Generate an AI explanation using the Groq API.
 
-    Returns a dict with ``mode`` always set to ``"groq"`` on success. On any
-    failure (missing key, network, auth, rate limit, timeout) returns an error
-    result with ``mode`` set to ``"error"`` and a user-facing ``error`` message.
-    Never silently substitutes rule-based output.
+    Returns a dict with ``mode`` set to ``"groq"`` on success or ``"truncated"``
+    when Groq stopped at the completion limit (preserving any partial text plus
+    a warning and usage metadata). On any failure (missing key, network, auth,
+    context limit, rate limit, timeout) returns an error result with ``mode``
+    set to ``"error"`` and a user-facing ``error`` message. Never silently
+    substitutes rule-based output or switches models.
     """
     if not analysis.get("comparison"):
-        return {
-            "mode": "error",
-            "label": "AI-GENERATED (Groq)",
-            "error": "No complete-month comparison is available.",
-            "answer": None,
-            "question": question,
-            "facts_used": [],
-        }
+        return _groq_result(
+            question,
+            error="No complete-month comparison is available.",
+        )
 
     api_key = os.environ.get("GROQ_API_KEY", GROQ_API_KEY).strip()
     if not api_key:
-        return {
-            "mode": "error",
-            "label": "AI-GENERATED (Groq)",
-            "error": "Groq is not configured. Set GROQ_API_KEY in the backend environment.",
-            "answer": None,
-            "question": question,
-            "facts_used": [],
-        }
+        return _groq_result(
+            question,
+            error="Groq is not configured. Set GROQ_API_KEY in the backend environment.",
+        )
 
-    model = GROQ_MODEL or "llama-3.1-8b-instant"
+    model = GROQ_MODEL or DEFAULT_GROQ_MODEL
 
     try:
         Groq = _get_groq_client()
@@ -261,75 +367,79 @@ def explain_with_groq(question: str, analysis: dict) -> dict:
             temperature=0.2,
             max_completion_tokens=GROQ_MAX_COMPLETION_TOKENS,
         )
+        usage = _extract_usage(response)
         if not response.choices or len(response.choices) == 0:
-            return {
-                "mode": "error",
-                "label": "AI-GENERATED (Groq)",
-                "error": "Groq returned no response choices.",
-                "answer": None,
-                "question": question,
-                "facts_used": [],
-            }
+            return _groq_result(
+                question,
+                error="Groq returned no response choices.",
+                usage=usage,
+                model=model,
+            )
         choice = response.choices[0]
-        finish_reason = getattr(choice, "finish_reason", None)
-        if finish_reason == "length":
-            return {
-                "mode": "error",
-                "label": "AI-GENERATED (Groq)",
-                "error": (
-                    "Groq response was truncated at the "
-                    f"{GROQ_MAX_COMPLETION_TOKENS}-token completion limit."
-                ),
-                "answer": None,
-                "question": question,
-                "facts_used": [],
-            }
-        message = choice.message
+        raw_finish_reason = getattr(choice, "finish_reason", None)
+        finish_reason = (
+            str(raw_finish_reason).strip().lower()
+            if raw_finish_reason is not None
+            else None
+        )
+        message = getattr(choice, "message", None)
         content = getattr(message, "content", None)
-        if not content or not content.strip():
-            return {
-                "mode": "error",
-                "label": "AI-GENERATED (Groq)",
-                "error": "Groq returned an empty answer.",
-                "answer": None,
-                "question": question,
-                "facts_used": [],
-            }
-        text = content.strip()
+        text = content.strip() if isinstance(content, str) and content.strip() else None
+        completion_detail = ""
+        if usage and usage.get("completion_tokens") is not None:
+            completion_detail = (
+                f" Actual completion tokens: {usage['completion_tokens']:,}."
+            )
+        if finish_reason in _TRUNCATION_FINISH_REASONS:
+            if text:
+                warning = (
+                    f"Groq response was truncated at the "
+                    f"{GROQ_MAX_COMPLETION_TOKENS:,}-token completion limit and may be "
+                    f"incomplete.{completion_detail} Treat the partial report below as "
+                    "incomplete."
+                )
+            else:
+                warning = (
+                    f"Groq response was truncated at the "
+                    f"{GROQ_MAX_COMPLETION_TOKENS:,}-token completion limit before any "
+                    f"text was returned.{completion_detail} The report is incomplete."
+                )
+            return _groq_result(
+                question,
+                mode="truncated",
+                label=f"AI-GENERATED (Groq · {model}) · TRUNCATED",
+                answer=text,
+                warning=warning,
+                usage=usage,
+                truncated=True,
+                truncation_reason=finish_reason,
+                model=model,
+            )
+        if not text:
+            return _groq_result(
+                question,
+                error="Groq returned an empty answer.",
+                usage=usage,
+                model=model,
+            )
     except ImportError:
-        return {
-            "mode": "error",
-            "label": "AI-GENERATED (Groq)",
-            "error": "Groq SDK is not installed.",
-            "answer": None,
-            "question": question,
-            "facts_used": [],
-        }
-    except Exception as exc:  # network, quota, auth, model, timeout errors
-        return {
-            "mode": "error",
-            "label": "AI-GENERATED (Groq)",
-            "error": _groq_error_message(exc),
-            "answer": None,
-            "question": question,
-            "facts_used": [],
-        }
+        return _groq_result(
+            question,
+            error="Groq SDK is not installed.",
+            model=model,
+        )
+    except Exception as exc:  # network, quota, auth, model, context, timeout errors
+        return _groq_result(
+            question,
+            error=_groq_error_message(exc),
+            model=model,
+        )
 
-    if not text:
-        return {
-            "mode": "error",
-            "label": "AI-GENERATED (Groq)",
-            "error": "Groq returned an empty answer.",
-            "answer": None,
-            "question": question,
-            "facts_used": [],
-        }
-
-    return {
-        "mode": "groq",
-        "label": f"AI-GENERATED (Groq · {model})",
-        "answer": text,
-        "question": question,
-        "facts_used": ["aggregates_only"],
-        "error": None,
-    }
+    return _groq_result(
+        question,
+        mode="groq",
+        label=f"AI-GENERATED (Groq · {model})",
+        answer=text,
+        usage=usage,
+        model=model,
+    )

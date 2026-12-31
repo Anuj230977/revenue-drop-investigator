@@ -665,6 +665,7 @@ def test_groq_status_configured_when_key_set(tmp_path, monkeypatch):
     body = response.json()
     assert body["configured"] is True
     assert body["model"] == "llama-3.1-8b-instant"
+    assert body["max_completion_tokens"] == 8192
     assert "GROQ_API_KEY" not in str(body)
     assert "key" not in str(body).lower()
 
@@ -1049,7 +1050,7 @@ def test_groq_request_uses_compact_json_and_completion_cap(monkeypatch):
     question = "Why did revenue drop?"
     answer = groq_client.explain_with_groq(question, analysis)
     assert answer["mode"] == "error"
-    assert captured["max_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS == 1536
+    assert captured["max_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS == 8192
     assert captured["temperature"] == 0.2
     assert captured["messages"][0]["role"] == "system"
     assert captured["messages"][1]["role"] == "user"
@@ -1312,25 +1313,32 @@ def test_groq_413_tpm_error_is_clear_and_sanitized(monkeypatch):
     assert "Error code" not in error
 
 
-def test_groq_truncated_response_is_rejected(monkeypatch):
-    """A response stopped by the completion cap is rejected, not partially accepted."""
+def test_groq_truncated_response_preserves_partial_output_and_warns(monkeypatch):
+    """A response stopped by the completion cap is marked truncated, not complete."""
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
     from backend.app import groq_client
 
     analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+    partial = "## Executive Summary\nRevenue changed by a partial amount of $"
 
     class FakeMessage:
-        content = "Revenue changed by a partial amount of $"
+        content = partial
 
     class FakeChoice:
         message = FakeMessage()
         finish_reason = "length"
+
+    class FakeUsage:
+        prompt_tokens = 321
+        completion_tokens = groq_client.GROQ_MAX_COMPLETION_TOKENS
+        total_tokens = 321 + groq_client.GROQ_MAX_COMPLETION_TOKENS
 
     class FakeCompletions:
         @staticmethod
         def create(*args, **kwargs):
             class FakeResp:
                 choices = [FakeChoice()]
+                usage = FakeUsage()
 
             return FakeResp()
 
@@ -1345,10 +1353,439 @@ def test_groq_truncated_response_is_rejected(monkeypatch):
 
     monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
     answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "truncated"
+    assert answer["truncated"] is True
+    assert answer["truncation_reason"] == "length"
+    assert answer["answer"] == partial
+    assert answer["error"] is None
+    assert "TRUNCATED" in answer["label"]
+    assert "truncated" in answer["warning"].lower()
+    assert "incomplete" in answer["warning"].lower()
+    assert f"{groq_client.GROQ_MAX_COMPLETION_TOKENS:,}" in answer["warning"]
+    assert "Actual completion tokens:" in answer["warning"]
+    assert answer["usage"] == {
+        "prompt_tokens": 321,
+        "completion_tokens": groq_client.GROQ_MAX_COMPLETION_TOKENS,
+        "total_tokens": 321 + groq_client.GROQ_MAX_COMPLETION_TOKENS,
+        "remaining_completion_tokens": 0,
+    }
+    assert answer["max_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS
+
+
+def test_groq_length_limit_without_partial_text_is_incomplete(monkeypatch):
+    """A length-limit response with no text still identifies truncation and usage."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    from backend.app import groq_client
+
+    analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+
+    class FakeChoice:
+        message = type("M", (), {"content": None})()
+        finish_reason = "MAX_TOKENS"
+
+    class FakeUsage:
+        prompt_tokens = 200
+        completion_tokens = 900
+        total_tokens = 1100
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            return type("R", (), {"choices": [FakeChoice()], "usage": FakeUsage()})()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "truncated"
+    assert answer["answer"] is None
+    assert "truncated" in answer["warning"].lower()
+    assert "before any text was returned" in answer["warning"].lower()
+    assert "incomplete" in answer["warning"].lower()
+    assert answer["usage"]["completion_tokens"] == 900
+    assert answer["usage"]["remaining_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS - 900
+
+
+def _groq_fake_call(
+    monkeypatch,
+    *,
+    content: str | None = "Answer from aggregates.",
+    finish_reason: str | None = "stop",
+    usage: object = "missing",
+    choices: bool = True,
+    exc: Exception | None = None,
+):
+    """Build a fake Groq SDK call and return (answer, captured_kwargs)."""
+    from backend.app import groq_client
+
+    captured: dict = {}
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            captured.update(kwargs)
+            if exc is not None:
+                raise exc
+            attrs = {}
+            if choices:
+                attrs["choices"] = [
+                    type(
+                        "FakeChoice",
+                        (),
+                        {
+                            "message": type("FakeMessage", (), {"content": content})(),
+                            "finish_reason": finish_reason,
+                        },
+                    )()
+                ]
+            else:
+                attrs["choices"] = []
+            if usage != "missing":
+                attrs["usage"] = usage
+            return type("FakeResp", (), attrs)()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+            self.chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    analysis = {"comparison": {"baseline_month": "2025-04", "current_month": "2025-05"}}
+    return groq_client.explain_with_groq("Why did revenue drop?", analysis), captured
+
+
+def test_groq_completion_cap_is_centralised_and_within_verified_limits():
+    """Completion cap is centralised and stays within every verified model limit."""
+    from backend.app import config, groq_client
+
+    cap = groq_client.GROQ_MAX_COMPLETION_TOKENS
+    assert cap == config.GROQ_MAX_COMPLETION_TOKENS == 8192
+    assert 1536 < cap
+    assert "llama-3.1-8b-instant" in config.GROQ_VERIFIED_MODEL_LIMITS
+    assert "openai/gpt-oss-120b" in config.GROQ_VERIFIED_MODEL_LIMITS
+    for limits in config.GROQ_VERIFIED_MODEL_LIMITS.values():
+        assert limits["context_window_tokens"] == 131_072
+        assert 0 < cap < limits["max_completion_tokens"]
+        assert cap < limits["context_window_tokens"]
+
+
+def test_groq_usage_metadata_and_remaining_budget(monkeypatch):
+    """Actual prompt/completion/total usage is returned with remaining budget."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    from backend.app import groq_client
+
+    usage = type(
+        "Usage",
+        (),
+        {"prompt_tokens": 120, "completion_tokens": 480, "total_tokens": 600},
+    )()
+    answer, captured = _groq_fake_call(monkeypatch, content="Report", usage=usage)
+    assert captured["max_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS
+    assert captured["model"] == (
+        groq_client.GROQ_MODEL or groq_client.DEFAULT_GROQ_MODEL
+    )
+    assert answer["mode"] == "groq"
+    assert answer["answer"] == "Report"
+    assert answer["truncated"] is False
+    assert answer["warning"] is None
+    assert answer["usage"] == {
+        "prompt_tokens": 120,
+        "completion_tokens": 480,
+        "total_tokens": 600,
+        "remaining_completion_tokens": groq_client.GROQ_MAX_COMPLETION_TOKENS - 480,
+    }
+    assert answer["max_completion_tokens"] == groq_client.GROQ_MAX_COMPLETION_TOKENS
+    assert answer["model"] == captured["model"]
+
+
+def test_groq_missing_usage_metadata_does_not_invent_values(monkeypatch):
+    """Missing usage metadata stays None while the report still succeeds."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    answer, _ = _groq_fake_call(monkeypatch, content="Report without usage", usage="missing")
+    assert answer["mode"] == "groq"
+    assert answer["answer"] == "Report without usage"
+    assert answer["usage"] is None
+    assert answer["max_completion_tokens"] == 8192
+    assert answer["truncated"] is False
+
+    answer_none, _ = _groq_fake_call(monkeypatch, content="Report", usage=None)
+    assert answer_none["mode"] == "groq"
+    assert answer_none["usage"] is None
+
+
+def test_groq_usage_total_derivation_invalid_values_and_budget_floor():
+    """Totals derive only from actual counts; invalid metadata is ignored."""
+    from backend.app import groq_client
+
+    derived = type(
+        "Resp",
+        (),
+        {"usage": {"prompt_tokens": 50, "completion_tokens": 25}},
+    )()
+    assert groq_client._extract_usage(derived) == {
+        "prompt_tokens": 50,
+        "completion_tokens": 25,
+        "total_tokens": 75,
+        "remaining_completion_tokens": 8192 - 25,
+    }
+
+    invalid = type(
+        "Resp",
+        (),
+        {"usage": {"prompt_tokens": True, "completion_tokens": "10", "total_tokens": -1}},
+    )()
+    assert groq_client._extract_usage(invalid) is None
+
+    over_cap = type(
+        "Resp",
+        (),
+        {"usage": {"prompt_tokens": 10, "completion_tokens": 9000, "total_tokens": 9010}},
+    )()
+    assert groq_client._extract_usage(over_cap)["remaining_completion_tokens"] == 0
+
+
+def test_groq_context_limit_error_is_explicit_and_sanitized(monkeypatch):
+    """Context-window rejections get an explicit message without provider internals."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-secret-key-do-not-expose")
+    raw_org = "org_SECRET_context"
+
+    class FakeBadRequest(Exception):
+        status_code = 400
+        body = {
+            "error": {
+                "message": (
+                    f"Request exceeds maximum context length for organization `{raw_org}`: "
+                    "too many tokens in messages."
+                ),
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        }
+
+    answer, _ = _groq_fake_call(
+        monkeypatch,
+        exc=FakeBadRequest(
+            f"Error code: 400 - raw provider body {raw_org} test-secret-key-do-not-expose"
+        ),
+    )
     assert answer["mode"] == "error"
     assert answer["answer"] is None
-    assert "truncated" in answer["error"].lower()
-    assert str(groq_client.GROQ_MAX_COMPLETION_TOKENS) in answer["error"]
+    error = answer["error"]
+    assert "context window" in error.lower()
+    assert "HTTP 400" in error
+    assert raw_org not in error
+    assert "test-secret-key-do-not-expose" not in error
+    assert "raw provider" not in error
+    assert "too many tokens" not in error.lower()
+
+
+def test_groq_auth_rate_and_model_errors_are_explicit(monkeypatch):
+    """Auth, rate-limit and model availability errors are clear and key-free."""
+    monkeypatch.setenv("GROQ_API_KEY", "test-secret-key-do-not-expose")
+    for status, expected in (
+        (401, "authentication failed"),
+        (403, "authentication failed"),
+        (404, "model is unavailable"),
+        (429, "rate limit exceeded"),
+    ):
+        class FakeError(Exception):
+            status_code = status
+            body = {"error": {"message": "raw provider detail test-secret-key-do-not-expose"}}
+
+        answer, _ = _groq_fake_call(
+            monkeypatch,
+            exc=FakeError(f"raw exception test-secret-key-do-not-expose status {status}"),
+        )
+        assert answer["mode"] == "error"
+        assert answer["answer"] is None
+        assert expected in answer["error"].lower()
+        assert str(status) in answer["error"]
+        assert "test-secret-key-do-not-expose" not in answer["error"]
+        assert "raw provider" not in answer["error"].lower()
+        assert answer["usage"] is None
+        assert answer["max_completion_tokens"] == 8192
+
+
+def test_groq_api_failure_never_calls_rule_based_endpoint(monkeypatch):
+    """POST /api/explain surfaces the Groq error and never silently runs rule-based."""
+    from backend.app import main
+
+    client = TestClient(app)
+    assert client.post("/api/demo/load").status_code == 200
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+
+    def fail_groq(*args, **kwargs):
+        raise RuntimeError("provider down")
+
+    class FakeCompletions:
+        create = staticmethod(fail_groq)
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        chat = FakeChat()
+
+    from backend.app import groq_client
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+
+    def rule_based_bomb(*args, **kwargs):
+        raise AssertionError("rule_based must not be called after a Groq failure")
+
+    monkeypatch.setattr(main, "rule_based", rule_based_bomb)
+    response = client.post(
+        "/api/explain",
+        json={
+            "question": "Why did revenue drop?",
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "error"
+    assert body["answer"] is None
+    assert body["error"]
+    assert body["facts_used"] == []
+    assert body["truncated"] is False
+    assert body["max_completion_tokens"] == 8192
+
+
+def test_groq_request_messages_are_aggregate_only_and_exclude_key(monkeypatch):
+    """The full SDK messages contain aggregates only, never raw rows or the key."""
+    secret_key = "test-secret-key-do-not-expose"
+    monkeypatch.setenv("GROQ_API_KEY", secret_key)
+    from backend.app import groq_client
+
+    captured = {}
+
+    class FakeCompletions:
+        @staticmethod
+        def create(*args, **kwargs):
+            captured.update(kwargs)
+            return type(
+                "Resp",
+                (),
+                {
+                    "choices": [
+                        type(
+                            "Choice",
+                            (),
+                            {
+                                "message": type("Msg", (), {"content": "Report"})(),
+                                "finish_reason": "stop",
+                            },
+                        )()
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                },
+            )()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+            self.chat = FakeChat()
+
+    monkeypatch.setattr(groq_client, "_get_groq_client", lambda: FakeClient)
+    analysis = {
+        "comparison": {
+            "baseline_month": "2025-04",
+            "current_month": "2025-05",
+            "baseline_gmv": 100.0,
+            "current_gmv": 80.0,
+            "categories": [
+                {"key": "electronics", "baseline": 60.0, "current": 40.0, "delta": -20.0, "share_of_delta": 1.0}
+            ],
+            "regions": [
+                {"key": "SP", "baseline": 50.0, "current": 30.0, "delta": -20.0, "share_of_delta": 1.0}
+            ],
+        },
+        "months": [
+            {"month": "2025-04", "gmv": 100.0, "orders": 10, "aov": 10.0, "complete": True}
+        ],
+        "filters": {"statuses": ["delivered"], "category": "all", "state": "all"},
+        # Raw/row-level data that must never be serialized into the request.
+        "orders": [
+            {
+                "order_id": "ORD-SECRET-0001",
+                "customer_id": "CUST-SECRET-0001",
+                "customer_name": "Private Person",
+                "customer_email": "private@example.com",
+                "rows": [{"order_id": "ORD-SECRET-0001"}],
+            }
+        ],
+    }
+    answer = groq_client.explain_with_groq("Why did revenue drop?", analysis)
+    assert answer["mode"] == "groq"
+    assert answer["usage"]["prompt_tokens"] == 10
+    system_content = captured["messages"][0]["content"]
+    user_content = captured["messages"][1]["content"]
+    assert secret_key not in system_content and secret_key not in user_content
+    for forbidden in (
+        "ORD-SECRET-0001",
+        "CUST-SECRET-0001",
+        "Private Person",
+        "private@example.com",
+        "order_id",
+        "customer_id",
+        "customer_name",
+        "customer_email",
+    ):
+        assert forbidden not in user_content
+    payload = json.loads(user_content.split("\n", 1)[1])
+    assert payload["active_filters"] == {
+        "statuses": ["delivered"],
+        "category": "all",
+        "state": "all",
+    }
+    assert payload["category_contributions"][0]["category"] == "electronics"
+    assert payload["state_contributions"][0]["state"] == "SP"
+    assert set(payload) == {
+        "question",
+        "baseline_month",
+        "current_month",
+        "baseline_incomplete",
+        "current_incomplete",
+        "baseline_gmv",
+        "current_gmv",
+        "delta_gmv",
+        "delta_pct",
+        "baseline_orders",
+        "current_orders",
+        "delta_orders",
+        "baseline_aov",
+        "current_aov",
+        "delta_aov",
+        "baseline_shipping",
+        "current_shipping",
+        "delta_shipping",
+        "volume_effect",
+        "ticket_effect",
+        "reconciles",
+        "payments_available",
+        "payment_total_on_included_orders",
+        "category_contributions",
+        "state_contributions",
+        "months",
+        "active_filters",
+    }
 
 
 def test_groq_explicit_error_no_silent_fallback(monkeypatch):
