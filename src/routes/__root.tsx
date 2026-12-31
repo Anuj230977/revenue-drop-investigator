@@ -1,6 +1,7 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { AuthProvider } from "@/lib/auth/provider";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
+import { RevenueWorkspaceProvider } from "@/components/revenue/workspace-context";
 import appCss from "../styles.css?url";
 
 const APP_NAME = "Revenue Drop Investigator";
@@ -11,7 +12,7 @@ export const Route = createRootRoute({
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: APP_NAME },
-      { name: "theme-color", content: "#f3efe6" },
+      { name: "theme-color", content: "#f4f2ed" },
     ],
     links: [
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
@@ -34,7 +35,9 @@ export const Route = createRootRoute({
       <body>
         <PreviewHostBridge />
         <AuthProvider>
-          <Outlet />
+          <RevenueWorkspaceProvider>
+            <Outlet />
+          </RevenueWorkspaceProvider>
         </AuthProvider>
         <Scripts />
       </body>

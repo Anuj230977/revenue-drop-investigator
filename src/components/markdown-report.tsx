@@ -16,7 +16,7 @@ function renderInline(parts: MarkdownInline[], keyPrefix: string): ReactNode[] {
     }
     if (part.type === "code") {
       return (
-        <code key={key} className="rounded bg-bg px-1 py-0.5 font-mono text-xs">
+        <code key={key} className="rounded-md border border-line bg-surface px-1.5 py-0.5 font-mono text-[12px] text-accent-strong">
           {part.text}
         </code>
       );
@@ -26,8 +26,10 @@ function renderInline(parts: MarkdownInline[], keyPrefix: string): ReactNode[] {
 }
 
 function headingClass(level: number): string {
-  if (level <= 2) return "serif mt-4 text-lg leading-snug text-ink first:mt-0";
-  if (level === 3) return "mt-3 text-base font-semibold text-ink first:mt-0";
+  if (level <= 2) {
+    return "serif border-b border-line pb-1.5 text-[1.15rem] leading-snug text-ink first:mt-0 [&:not(:first-child)]:mt-5";
+  }
+  if (level === 3) return "mt-4 text-[15px] font-semibold text-ink first:mt-0";
   return "mt-3 text-sm font-semibold text-ink first:mt-0";
 }
 
@@ -37,7 +39,7 @@ export function MarkdownReport({ text }: { text: string }) {
   if (!blocks.length) return null;
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2.5 text-[14px] leading-6 text-ink/90">
       {blocks.map((block, blockIndex) => {
         const key = `block-${blockIndex}`;
         if (block.type === "heading") {
@@ -66,7 +68,9 @@ export function MarkdownReport({ text }: { text: string }) {
           return (
             <ListTag
               key={key}
-              className={`space-y-1 pl-5 text-sm leading-6 ${block.ordered ? "list-decimal" : "list-disc"}`}
+              className={`space-y-1.5 pl-5 text-sm leading-6 marker:text-accent ${
+                block.ordered ? "list-decimal" : "list-disc"
+              }`}
             >
               {block.items.map((item, itemIndex) => (
                 <li key={`${key}-${itemIndex}`}>{renderInline(item, `${key}-${itemIndex}`)}</li>
