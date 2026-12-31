@@ -114,7 +114,7 @@ export function SegmentedControl<T extends string>({
   size = "sm",
 }: {
   value: T;
-  options: { value: T; label: string; icon?: IconComponent }[];
+  options: { value: T; label: string; icon?: IconComponent; title?: string }[];
   onChange: (value: T) => void;
   ariaLabel: string;
   size?: "sm" | "md";
@@ -134,6 +134,7 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             type="button"
             aria-pressed={active}
+            title={option.title}
             onClick={() => onChange(option.value)}
             className={`inline-flex ${height} items-center gap-1.5 rounded-md font-semibold whitespace-nowrap transition-colors ${
               active

@@ -1,8 +1,8 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   ChartSpline,
-  Database,
+  ChevronDown,
   Download,
   Filter,
   LayoutDashboard,
@@ -135,6 +135,7 @@ export function Sidebar({
   onStatusChange,
   onReset,
 }: SidebarProps) {
+  const [filtersOpen, setFiltersOpen] = useState(true);
   return (
     <>
       {mobileOpen ? (
@@ -242,20 +243,35 @@ export function Sidebar({
 
           <section
             aria-label="Global filters"
-            className={`shrink-0 border-t border-sidebar-line px-3 py-3 ${collapsed ? "lg:hidden" : ""}`}
+            className={`shrink-0 border-t border-sidebar-line px-3 ${filtersOpen ? "py-3" : "py-2"} ${collapsed ? "lg:hidden" : ""}`}
           >
-            <div className="mb-2 flex items-center justify-between gap-2 px-1">
-              <div className="flex min-w-0 items-center gap-2">
-                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[#8fe0ce]" />
-                <h2 className="truncate text-[10px] font-semibold tracking-[0.16em] text-white/70 uppercase">
-                  Global filters
-                </h2>
-                {activeFilterCount > 0 ? (
-                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#8fe0ce]/15 px-1 text-[10px] font-semibold text-[#8fe0ce]">
-                    {activeFilterCount}
+            <div className={`flex items-center justify-between gap-2 px-1 ${filtersOpen ? "mb-2" : ""}`}>
+              <h2 className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setFiltersOpen((open) => !open)}
+                  aria-expanded={filtersOpen}
+                  aria-controls="global-filters-panel"
+                  title={filtersOpen ? "Collapse global filters" : "Expand global filters"}
+                  className="-mx-1.5 flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left outline-none transition-colors hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-[#8fe0ce]/50"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[#8fe0ce]" />
+                  <span className="truncate text-[10px] font-semibold tracking-[0.16em] text-white/70 uppercase">
+                    Global filters
                   </span>
-                ) : null}
-              </div>
+                  {activeFilterCount > 0 ? (
+                    <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[#8fe0ce]/15 px-1 text-[10px] font-semibold text-[#8fe0ce]">
+                      {activeFilterCount}
+                    </span>
+                  ) : null}
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={`h-3.5 w-3.5 shrink-0 text-white/50 transition-transform duration-200 ease-out motion-reduce:transition-none ${
+                      filtersOpen ? "rotate-180" : "rotate-0"
+                    }`}
+                  />
+                </button>
+              </h2>
               <button
                 type="button"
                 onClick={onReset}
@@ -268,6 +284,15 @@ export function Sidebar({
               </button>
             </div>
 
+            <div
+              id="global-filters-panel"
+              aria-hidden={!filtersOpen}
+              inert={!filtersOpen}
+              className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                filtersOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+              }`}
+            >
+              <div className="min-h-0 overflow-hidden">
             <div className="rounded-xl border border-sidebar-line bg-white/[0.045] p-2.5">
               <div className="grid gap-2.5">
                 <div className="grid grid-cols-2 gap-2">
@@ -359,6 +384,8 @@ export function Sidebar({
                 Updating analysis…
               </div>
             ) : null}
+              </div>
+            </div>
           </section>
 
           <div
@@ -393,24 +420,6 @@ export function Sidebar({
           </div>
 
         <div className="shrink-0 border-t border-sidebar-line p-3">
-          <div
-            className={`mb-2 rounded-xl border border-sidebar-line bg-white/[0.04] p-2.5 ${
-              collapsed ? "lg:hidden" : ""
-            }`}
-          >
-            <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-              <Database className="h-3.5 w-3.5" />
-              Active dataset
-            </div>
-            <p className="mt-1 truncate text-xs font-semibold text-white/85" title={analysis?.label ?? "NO DATA"}>
-              {analysis?.label ?? "NO DATA"}
-            </p>
-            {analysis?.synthetic ? (
-              <p className="mt-0.5 text-[10px] leading-4 text-[#f3c98b]">Synthetic demo data — not real customers</p>
-            ) : (
-              <p className="mt-0.5 text-[10px] text-white/40">Local Python analytics · DuckDB</p>
-            )}
-          </div>
           <button
             type="button"
             onClick={onToggleCollapsed}

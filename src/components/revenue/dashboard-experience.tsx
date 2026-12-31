@@ -1,17 +1,20 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
-  CalendarRange,
   ChartSpline,
+  ChevronDown,
   CircleDollarSign,
   Database,
+  Gauge,
+  Layers,
   Loader2,
   ReceiptText,
   RefreshCw,
   RotateCcw,
+  Scale,
   ShoppingBag,
   Truck,
 } from "lucide-react";
@@ -24,6 +27,7 @@ import {
   type Analysis,
   type Comparison,
 } from "@/lib/revenue/api";
+import type { TrendCoverage } from "@/lib/revenue/dashboard";
 import { compactMoneyAxisTick } from "./charts";
 import {
   ContributionSlicerCard,
@@ -33,7 +37,23 @@ import {
 } from "./dashboard-charts";
 import { DashboardHeaderArt } from "./dashboard-header-art";
 import { DashboardKpiCard, DashboardKpiSkeletons } from "./dashboard-kpis";
+import {
+  DashboardAnchorRail,
+  DashboardScrollProgress,
+  Reveal,
+  useInView,
+  type DashboardAnchorSection,
+} from "./dashboard-motion";
+import { SegmentedControl } from "./ui";
 import { useRevenueWorkspace } from "./workspace-context";
+
+const DASHBOARD_SECTIONS: DashboardAnchorSection[] = [
+  { id: "dashboard-kpis", label: "Overview", icon: Gauge },
+  { id: "revenue-performance", label: "Revenue trend", icon: ChartSpline },
+  { id: "supporting-trends", label: "Supporting trends", icon: Activity },
+  { id: "contribution", label: "Contribution", icon: Layers },
+  { id: "accounting-bridge", label: "Accounting bridge", icon: Scale },
+];
 
 type SliceResult = {
   key: string;
@@ -57,7 +77,7 @@ function deltaOrdersText(delta: number): string {
   return `${delta >= 0 ? "+" : "\u2212"}${Math.abs(delta).toLocaleString("en-US")} orders`;
 }
 
-function HeaderSelect({
+function DisplaySelect({
   id,
   label,
   value,
@@ -73,20 +93,176 @@ function HeaderSelect({
   children: ReactNode;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <label htmlFor={id} className="text-[10px] font-semibold tracking-[0.12em] text-muted uppercase">
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="text-[10px] font-semibold tracking-[0.1em] text-muted uppercase">
         {label}
       </label>
-      <select
-        id={id}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        disabled={disabled}
-        className="h-10 w-full min-w-0 rounded-lg border border-line bg-surface-soft px-3 text-sm font-medium text-ink outline-none transition focus:border-accent focus:ring-2 focus:ring-accent/10 disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        {children}
-      </select>
+      <div className="relative min-w-0">
+        <select
+          id={id}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          disabled={disabled}
+          className="h-9 w-full min-w-0 appearance-none rounded-lg border border-line bg-surface pr-7 pl-2.5 text-xs font-medium text-ink outline-none transition hover:border-line-strong focus:border-accent focus:ring-2 focus:ring-accent/10 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {children}
+        </select>
+        <ChevronDown className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+      </div>
     </div>
+  );
+}
+
+function DashboardDisplayPanel({
+  coverage,
+  onCoverageChange,
+  baselineValue,
+  currentValue,
+  baselineOptions,
+  currentOptions,
+  onBaselineChange,
+  onCurrentChange,
+  status,
+  statusOptions,
+  onStatusChange,
+  monthsSelectable,
+  hasMonthPair,
+  periodText,
+  periodIsPinned,
+  busy,
+  statusDisabled,
+  onUseLatest,
+}: {
+  coverage: TrendCoverage;
+  onCoverageChange: (value: TrendCoverage) => void;
+  baselineValue: string;
+  currentValue: string;
+  baselineOptions: string[];
+  currentOptions: string[];
+  onBaselineChange: (value: string) => void;
+  onCurrentChange: (value: string) => void;
+  status: string;
+  statusOptions: string[];
+  onStatusChange: (value: string) => void;
+  monthsSelectable: boolean;
+  hasMonthPair: boolean;
+  periodText: string;
+  periodIsPinned: boolean;
+  busy: boolean;
+  statusDisabled: boolean;
+  onUseLatest: () => void;
+}) {
+  return (
+    <>
+      <div className="min-w-0">
+        <p className="eyebrow text-muted">Display</p>
+        <div className="mt-2">
+          <SegmentedControl
+            ariaLabel="Trend coverage for all four trend charts"
+            value={coverage}
+            onChange={onCoverageChange}
+            options={[
+              {
+                value: "all",
+                label: "All months",
+                title:
+                  "Full monthly history returned by the API, including months the dataset does not fully cover.",
+              },
+              {
+                value: "complete",
+                label: "Complete",
+                title:
+                  "Only calendar months fully covered by the dataset, from the first day through the last day.",
+              },
+            ]}
+          />
+        </div>
+        <p className="mt-1.5 text-[10px] leading-4 text-muted">
+          Trend coverage for Revenue performance, Monthly orders, Monthly AOV and Monthly shipping.
+        </p>
+      </div>
+
+      <div className="h-px bg-line/80" aria-hidden="true" />
+
+      <div role="group" aria-label="Shared reporting controls" className="flex min-w-0 flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <p className="eyebrow text-muted">Shared period</p>
+          <span className="text-[10px] font-semibold text-muted">
+            {periodIsPinned ? "Custom" : "Latest complete"}
+          </span>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-1">
+          <DisplaySelect
+            id="dashboard-baseline-month"
+            label="Baseline month"
+            value={baselineValue}
+            onChange={onBaselineChange}
+            disabled={!monthsSelectable || busy}
+          >
+            {baselineValue === "" ? (
+              <option value="">{hasMonthPair ? "Select baseline month" : "No complete months"}</option>
+            ) : null}
+            {baselineOptions.map((month) => (
+              <option key={month} value={month} disabled={month === currentValue}>
+                {month}
+              </option>
+            ))}
+          </DisplaySelect>
+
+          <DisplaySelect
+            id="dashboard-comparison-month"
+            label="Comparison month"
+            value={currentValue}
+            onChange={onCurrentChange}
+            disabled={!monthsSelectable || busy}
+          >
+            {currentValue === "" ? (
+              <option value="">{hasMonthPair ? "Select comparison month" : "No complete months"}</option>
+            ) : null}
+            {currentOptions.map((month) => (
+              <option key={month} value={month} disabled={month === baselineValue}>
+                {month}
+              </option>
+            ))}
+          </DisplaySelect>
+        </div>
+
+        <DisplaySelect
+          id="dashboard-order-status"
+          label="Order status"
+          value={status}
+          onChange={onStatusChange}
+          disabled={statusDisabled}
+        >
+          {statusOptions.map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </DisplaySelect>
+
+        <span
+          role="status"
+          title={`Active ${periodText}`}
+          className="inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg border border-accent/20 bg-accent-soft px-2.5 py-1.5 text-[10.5px] font-semibold text-accent-strong"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+          <span className="truncate">Active {periodText}</span>
+        </span>
+
+        <button
+          type="button"
+          onClick={onUseLatest}
+          disabled={!periodIsPinned || !hasMonthPair || busy}
+          className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[11px] font-semibold text-ink transition hover:border-line-strong hover:bg-surface-soft disabled:cursor-default disabled:opacity-40"
+          title="Reset to the latest two complete months"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          Use latest
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -103,7 +279,7 @@ function DashboardLoadingSkeleton() {
           <div className="skeleton-shimmer h-6 w-28 rounded-full" />
         </div>
         <div className="flex flex-col gap-4 lg:flex-row">
-          <div className="skeleton-shimmer h-40 w-full rounded-xl lg:h-auto lg:w-[172px] 2xl:w-[184px]" />
+          <div className="skeleton-shimmer h-56 w-full rounded-xl lg:h-auto lg:w-[204px] xl:w-[216px]" />
           <div className="skeleton-shimmer h-[300px] min-w-0 flex-1 rounded-xl sm:h-[360px]" />
         </div>
       </div>
@@ -136,7 +312,11 @@ function DashboardKpis({ comparison, months }: { comparison: Comparison; months:
   const c = comparison;
   const sparkline = months.slice(-12).map((month) => month.gmv);
   return (
-    <section aria-label="Revenue Intelligence KPIs" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+    <section
+      id="dashboard-kpis"
+      aria-label="Revenue Intelligence KPIs"
+      className="grid scroll-mt-4 gap-4 sm:grid-cols-2 xl:grid-cols-5"
+    >
       <DashboardKpiCard
         index={0}
         variant="hero"
@@ -192,30 +372,175 @@ function darkEffectTone(value: number): string {
   return value < 0 ? "text-[#ffb4a8]" : value > 0 ? "text-[#8fe0ce]" : "text-white";
 }
 
-function ChangeDecomposition({ comparison }: { comparison: Comparison }) {
+const BRIDGE_STEPS = [
+  { number: "01", label: "Period", short: "Period" },
+  { number: "02", label: "Volume effect", short: "Volume" },
+  { number: "03", label: "Ticket effect", short: "Ticket" },
+  { number: "04", label: "Reconcile", short: "Reconcile" },
+] as const;
+
+const BRIDGE_ACTIVE_COLUMNS: Record<number, number[]> = {
+  0: [0, 3],
+  1: [1],
+  2: [2],
+  3: [0, 1, 2, 3],
+};
+
+function ChangeDecomposition({
+  comparison,
+  reducedMotion,
+}: {
+  comparison: Comparison;
+  reducedMotion: boolean;
+}) {
   const c = comparison;
-  const tiles = [
+  const periodKey = `${c.baseline_month}|${c.current_month}|${c.reconciles ? "1" : "0"}|${c.delta_gmv}`;
+  const { ref, inView } = useInView<HTMLElement>({
+    once: true,
+    rootMargin: "0px 0px -12% 0px",
+    threshold: 0.2,
+  });
+  const [step, setStep] = useState(reducedMotion ? 3 : 0);
+  const [playing, setPlaying] = useState(false);
+  const [runId, setRunId] = useState(0);
+
+  // Start the one-shot investigation sequence when the bridge scrolls into view.
+  useEffect(() => {
+    if (reducedMotion) {
+      setPlaying(false);
+      setStep(3);
+      return;
+    }
+    if (!inView) return;
+    setStep(0);
+    setPlaying(true);
+    setRunId((value) => value + 1);
+  }, [inView, reducedMotion, periodKey]);
+
+  // Advance one step at a time, then rest on the reconciliation step.
+  useEffect(() => {
+    if (!playing || reducedMotion) return;
+    if (step >= BRIDGE_STEPS.length - 1) {
+      setPlaying(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setStep((value) => Math.min(3, value + 1)), 900);
+    return () => window.clearTimeout(timer);
+  }, [playing, step, reducedMotion]);
+
+  function selectStep(index: number) {
+    setPlaying(false);
+    setStep(index);
+  }
+
+  function replay() {
+    setRunId((value) => value + 1);
+    if (reducedMotion) {
+      setStep(3);
+      return;
+    }
+    setStep(0);
+    setPlaying(true);
+  }
+
+  /*
+   * Chart geometry only: the waterfall plots the API-returned identity
+   * baseline_gmv + volume_effect + ticket_effect = current_gmv. No new business
+   * metrics are derived here; every label uses an API field directly.
+   */
+  const baseline = c.baseline_gmv;
+  const afterVolume = c.baseline_gmv + c.volume_effect;
+  const afterTicket = c.baseline_gmv + c.volume_effect + c.ticket_effect;
+  const current = c.current_gmv;
+  const levels = [baseline, afterVolume, afterTicket, current];
+  const lo = Math.min(...levels);
+  const hi = Math.max(...levels);
+  const span = hi - lo || Math.max(1, Math.abs(hi) * 0.1);
+  const domainMax = hi + span * 0.22;
+  const domainMin = lo - span * 0.22;
+
+  const W = 560;
+  const H = 236;
+  const padL = 12;
+  const padR = 12;
+  const padT = 38;
+  const padB = 50;
+  const colW = (W - padL - padR) / 4;
+  const plotH = H - padT - padB;
+  const barW = 48;
+  const y = (value: number) => padT + ((domainMax - value) / (domainMax - domainMin)) * plotH;
+  const cx = (index: number) => padL + colW * index + colW / 2;
+
+  function barRect(from: number, to: number) {
+    const y1 = y(from);
+    const y2 = y(to);
+    const rawTop = Math.min(y1, y2);
+    const rawHeight = Math.abs(y2 - y1);
+    const height = Math.max(3, rawHeight);
+    return {
+      top: height === rawHeight ? rawTop : rawTop - (height - rawHeight) / 2,
+      height,
+      direction: to >= from ? "up" : "down",
+    };
+  }
+
+  const baselineY = y(baseline);
+  const currentY = y(current);
+  const volumeBar = barRect(baseline, afterVolume);
+  const ticketBar = barRect(afterVolume, afterTicket);
+  const activeColumns = BRIDGE_ACTIVE_COLUMNS[step] ?? BRIDGE_ACTIVE_COLUMNS[3];
+  const allActive = step === BRIDGE_STEPS.length - 1;
+  const columnOpacity = (index: number) =>
+    allActive || activeColumns.includes(index) ? 1 : 0.38;
+
+  const details = [
     {
-      label: "Volume effect (orders)",
-      value: c.volume_effect,
+      label: BRIDGE_STEPS[0].label,
+      value: `${c.baseline_month} → ${c.current_month}`,
+      tone: "text-white",
+      formula: `Baseline ${money(c.baseline_gmv)} · Comparison ${money(c.current_gmv)}`,
+      note: "Shared reporting period chosen in the Display panel. Both months are complete calendar months for the same order scope and status.",
+    },
+    {
+      label: BRIDGE_STEPS[1].label,
+      value: signedMoney(c.volume_effect),
+      tone: darkEffectTone(c.volume_effect),
       formula: "(N1 − N0) × (A0 + A1) / 2",
+      note: "Order-volume effect valued at the midpoint average order value (N = orders, A = AOV returned by the API).",
     },
     {
-      label: "Ticket effect (AOV)",
-      value: c.ticket_effect,
+      label: BRIDGE_STEPS[2].label,
+      value: signedMoney(c.ticket_effect),
+      tone: darkEffectTone(c.ticket_effect),
       formula: "(A1 − A0) × (N0 + N1) / 2",
+      note: "Average-order-value effect at the midpoint order count. Negative means lower AOV reduced GMV; positive means higher AOV raised it.",
     },
     {
-      label: "Total GMV change",
-      value: c.delta_gmv,
-      formula: `${c.baseline_month} → ${c.current_month}`,
+      label: BRIDGE_STEPS[3].label,
+      value: signedMoney(c.delta_gmv),
+      tone: darkEffectTone(c.delta_gmv),
+      formula: `Volume effect ${signedMoney(c.volume_effect)} + ticket effect ${signedMoney(c.ticket_effect)} vs ΔGMV ${signedMoney(c.delta_gmv)}`,
+      note: c.reconciles
+        ? "The API reports that the volume and ticket effects reconcile exactly to the GMV change. This is an accounting identity, not a causal finding."
+        : "The API reports that the volume and ticket effects do not reconcile to the GMV change. Treat this split with caution.",
     },
   ];
+  const detail = details[step] ?? details[3];
+
+  const insightRows = [
+    { label: `Baseline GMV · ${c.baseline_month}`, value: money(c.baseline_gmv), step: 0, tone: "text-white" },
+    { label: "Volume effect (orders)", value: signedMoney(c.volume_effect), step: 1, tone: darkEffectTone(c.volume_effect) },
+    { label: "Ticket effect (AOV)", value: signedMoney(c.ticket_effect), step: 2, tone: darkEffectTone(c.ticket_effect) },
+    { label: `Comparison GMV · ${c.current_month}`, value: money(c.current_gmv), step: 3, tone: "text-white" },
+  ];
+
   return (
     <section
+      ref={ref}
+      id="accounting-bridge"
       aria-label="GMV change decomposition"
-      className="dashboard-decomp dashboard-enter relative min-w-0 overflow-hidden rounded-2xl border border-white/10 p-5 text-white sm:p-6"
-      style={{ animationDelay: "520ms" }}
+      data-revealed={reducedMotion || inView ? "true" : "false"}
+      className="dashboard-reveal dashboard-decomp relative min-w-0 scroll-mt-4 overflow-hidden rounded-2xl border border-white/10 p-5 text-white sm:p-6"
     >
       <div className="relative z-10 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -225,8 +550,7 @@ function ChangeDecomposition({ comparison }: { comparison: Comparison }) {
           </p>
           <h2 className="mt-1.5 text-[1.45rem] leading-tight text-white sm:text-[1.6rem]">Change decomposition</h2>
           <p className="mt-1 max-w-3xl text-[13px] leading-5 text-white/60">
-            Accounting split of the shared-period GMV change into order-volume and average-order-value effects. It is an
-            identity, not a causal finding.
+            A step-by-step accounting walk from baseline to comparison GMV. It is an identity, not a causal finding.
           </p>
         </div>
         <span
@@ -242,21 +566,310 @@ function ChangeDecomposition({ comparison }: { comparison: Comparison }) {
           {c.reconciles ? "Reconciles" : "Does not reconcile"}
         </span>
       </div>
-      <div className="relative z-10 mt-5 grid gap-3 sm:grid-cols-3">
-        {tiles.map((tile) => (
-          <div
-            key={tile.label}
-            className="rounded-xl border border-white/10 bg-white/[0.045] p-4 transition-colors duration-300 hover:border-white/20 hover:bg-white/[0.07]"
+
+      <div className="relative z-10 mt-5 flex flex-wrap items-center justify-between gap-3">
+        <ol aria-label="Investigation steps" className="grid min-w-0 flex-1 basis-[280px] grid-cols-2 gap-1.5 sm:grid-cols-4">
+          {BRIDGE_STEPS.map((item, index) => {
+            const active = step === index;
+            const done = step > index || allActive;
+            return (
+              <li key={item.label} className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => selectStep(index)}
+                  aria-pressed={active}
+                  data-step-state={active ? "active" : done ? "done" : "pending"}
+                  className={`flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-2 text-left transition-colors duration-200 ${
+                    active
+                      ? "border-[#8fe0ce]/45 bg-[#8fe0ce]/10 text-white"
+                      : "border-white/10 bg-white/[0.035] text-white/55 hover:border-white/20 hover:text-white/85"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.08em] uppercase">
+                    <span
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] font-bold ${
+                        active
+                          ? "bg-[#8fe0ce] text-[#0c1f1a]"
+                          : done
+                            ? "bg-[#8fe0ce]/25 text-[#a7ead9]"
+                            : "bg-white/10 text-white/55"
+                      }`}
+                    >
+                      {index + 1}
+                    </span>
+                    <span className="truncate">{item.short}</span>
+                  </span>
+                  <span className="block h-1 overflow-hidden rounded-full bg-white/10">
+                    <span
+                      className={`block h-full rounded-full transition-[width] duration-500 ease-out ${
+                        done ? "bg-[#8fe0ce]" : active ? "bg-[#8fe0ce]/80" : "bg-transparent"
+                      }`}
+                      style={{ width: done || active ? "100%" : "0%" }}
+                    />
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+        {reducedMotion ? null : (
+          <button
+            type="button"
+            onClick={replay}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3 text-[11px] font-semibold text-white/75 transition hover:border-white/30 hover:bg-white/[0.1] hover:text-white"
           >
-            <p className="text-[10px] font-semibold tracking-[0.1em] text-white/55 uppercase">{tile.label}</p>
-            <p
-              className={`tabular mt-1.5 text-2xl font-semibold tracking-[-0.03em] ${darkEffectTone(tile.value)}`}
-            >
-              {signedMoney(tile.value)}
+            <RotateCcw className="h-3.5 w-3.5" />
+            Replay sequence
+          </button>
+        )}
+      </div>
+
+      <div className="relative z-10 mt-4 grid gap-3 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
+        <div className="min-w-0 rounded-xl border border-white/10 bg-white/[0.035] p-3 sm:p-4">
+          <svg
+            key={runId}
+            viewBox={`0 0 ${W} ${H}`}
+            role="img"
+            aria-label={`Waterfall bridge: baseline ${money(baseline)} plus volume effect ${signedMoney(c.volume_effect)} plus ticket effect ${signedMoney(c.ticket_effect)} equals comparison ${money(current)}`}
+            className="h-auto w-full"
+          >
+            {/* connectors */}
+            <line
+              className="dashboard-wf-connector"
+              style={{ "--wf-delay": "340ms" } as CSSProperties}
+              x1={cx(0) + barW / 2}
+              x2={cx(1) - barW / 2}
+              y1={baselineY}
+              y2={baselineY}
+              stroke="rgba(255,255,255,0.34)"
+              strokeWidth="1.2"
+              strokeDasharray="4 5"
+            />
+            <line
+              className="dashboard-wf-connector"
+              style={{ "--wf-delay": "640ms" } as CSSProperties}
+              x1={cx(1) + barW / 2}
+              x2={cx(2) - barW / 2}
+              y1={y(afterVolume)}
+              y2={y(afterVolume)}
+              stroke="rgba(255,255,255,0.34)"
+              strokeWidth="1.2"
+              strokeDasharray="4 5"
+            />
+            <line
+              className="dashboard-wf-connector"
+              style={{ "--wf-delay": "940ms" } as CSSProperties}
+              x1={cx(2) + barW / 2}
+              x2={cx(3) - barW / 2}
+              y1={y(afterTicket)}
+              y2={currentY}
+              stroke="rgba(255,255,255,0.34)"
+              strokeWidth="1.2"
+              strokeDasharray="4 5"
+            />
+
+            {/* 1 · Baseline level */}
+            <g style={{ opacity: columnOpacity(0), transition: "opacity 300ms ease" }}>
+              <line
+                className="dashboard-wf-level"
+                style={{ "--wf-delay": "100ms" } as CSSProperties}
+                x1={cx(0) - barW / 2 - 8}
+                x2={cx(0) + barW / 2 + 8}
+                y1={baselineY}
+                y2={baselineY}
+                stroke="#f3c98b"
+                strokeOpacity="0.55"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+              />
+              <rect
+                className="dashboard-wf-level"
+                style={{ "--wf-delay": "160ms" } as CSSProperties}
+                x={cx(0) - barW / 2}
+                y={baselineY - 5}
+                width={barW}
+                height={10}
+                rx={5}
+                fill="#f3c98b"
+                fillOpacity="0.92"
+              />
+              <text
+                x={cx(0)}
+                y={Math.max(14, baselineY - 18)}
+                textAnchor="middle"
+                className="tabular dashboard-wf-value"
+                fill="#ffffff"
+                fontSize="11.5"
+                fontWeight="600"
+              >
+                {money(baseline)}
+              </text>
+              <text className="dashboard-wf-caption" x={cx(0)} y={H - 20} textAnchor="middle" fill="rgba(255,255,255,0.58)" fontSize="10" fontWeight="600">
+                Baseline
+              </text>
+              <text className="dashboard-wf-sub" x={cx(0)} y={H - 7} textAnchor="middle" fill="rgba(255,255,255,0.36)" fontSize="9">
+                {c.baseline_month}
+              </text>
+            </g>
+
+            {/* 2 · Volume effect floating bar */}
+            <g style={{ opacity: columnOpacity(1), transition: "opacity 300ms ease" }}>
+              <rect
+                className="dashboard-wf-bar"
+                data-direction={volumeBar.direction}
+                style={{ "--wf-delay": "420ms" } as CSSProperties}
+                x={cx(1) - barW / 2}
+                y={volumeBar.top}
+                width={barW}
+                height={volumeBar.height}
+                rx={6}
+                fill={c.volume_effect < 0 ? "#ffb4a8" : "#8fe0ce"}
+                fillOpacity="0.94"
+              />
+              <text
+                x={cx(1)}
+                y={Math.max(14, Math.min(y(baseline), y(afterVolume)) - 12)}
+                textAnchor="middle"
+                className="tabular dashboard-wf-value"
+                fill={c.volume_effect < 0 ? "#ffd0c7" : "#c6f7eb"}
+                fontSize="11.5"
+                fontWeight="600"
+              >
+                {signedMoney(c.volume_effect)}
+              </text>
+              <text className="dashboard-wf-caption" x={cx(1)} y={H - 20} textAnchor="middle" fill="rgba(255,255,255,0.58)" fontSize="10" fontWeight="600">
+                Volume
+              </text>
+              <text className="dashboard-wf-sub" x={cx(1)} y={H - 7} textAnchor="middle" fill="rgba(255,255,255,0.36)" fontSize="9">
+                orders effect
+              </text>
+            </g>
+
+            {/* 3 · Ticket effect floating bar */}
+            <g style={{ opacity: columnOpacity(2), transition: "opacity 300ms ease" }}>
+              <rect
+                className="dashboard-wf-bar"
+                data-direction={ticketBar.direction}
+                style={{ "--wf-delay": "760ms" } as CSSProperties}
+                x={cx(2) - barW / 2}
+                y={ticketBar.top}
+                width={barW}
+                height={ticketBar.height}
+                rx={6}
+                fill={c.ticket_effect < 0 ? "#ffb4a8" : "#8fe0ce"}
+                fillOpacity="0.94"
+              />
+              <text
+                x={cx(2)}
+                y={Math.max(14, Math.min(y(afterVolume), y(afterTicket)) - 12)}
+                textAnchor="middle"
+                className="tabular dashboard-wf-value"
+                fill={c.ticket_effect < 0 ? "#ffd0c7" : "#c6f7eb"}
+                fontSize="11.5"
+                fontWeight="600"
+              >
+                {signedMoney(c.ticket_effect)}
+              </text>
+              <text className="dashboard-wf-caption" x={cx(2)} y={H - 20} textAnchor="middle" fill="rgba(255,255,255,0.58)" fontSize="10" fontWeight="600">
+                Ticket
+              </text>
+              <text className="dashboard-wf-sub" x={cx(2)} y={H - 7} textAnchor="middle" fill="rgba(255,255,255,0.36)" fontSize="9">
+                AOV effect
+              </text>
+            </g>
+
+            {/* 4 · Comparison level */}
+            <g style={{ opacity: columnOpacity(3), transition: "opacity 300ms ease" }}>
+              <line
+                className="dashboard-wf-level"
+                style={{ "--wf-delay": "1040ms" } as CSSProperties}
+                x1={cx(3) - barW / 2 - 8}
+                x2={cx(3) + barW / 2 + 8}
+                y1={currentY}
+                y2={currentY}
+                stroke="#8fe0ce"
+                strokeOpacity="0.55"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+              />
+              <rect
+                className="dashboard-wf-level"
+                style={{ "--wf-delay": "1100ms" } as CSSProperties}
+                x={cx(3) - barW / 2}
+                y={currentY - 5}
+                width={barW}
+                height={10}
+                rx={5}
+                fill="#8fe0ce"
+                fillOpacity="0.95"
+              />
+              <text
+                x={cx(3)}
+                y={Math.max(14, currentY - 18)}
+                textAnchor="middle"
+                className="tabular dashboard-wf-value"
+                fill="#ffffff"
+                fontSize="11.5"
+                fontWeight="600"
+              >
+                {money(current)}
+              </text>
+              <text className="dashboard-wf-caption" x={cx(3)} y={H - 20} textAnchor="middle" fill="rgba(255,255,255,0.58)" fontSize="10" fontWeight="600">
+                Comparison
+              </text>
+              <text className="dashboard-wf-sub" x={cx(3)} y={H - 7} textAnchor="middle" fill="rgba(255,255,255,0.36)" fontSize="9">
+                {c.current_month}
+              </text>
+            </g>
+          </svg>
+          <p className="mt-1 text-[10px] leading-4 text-white/40">
+            Vertical scale is zoomed to the bridge range so volume and ticket steps stay readable. Floating bars show
+            API-returned effects; dashed connectors link each step.
+          </p>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-3">
+          <div
+            key={`${step}-${detail.label}`}
+            className="animate-rise flex min-w-0 flex-1 flex-col rounded-xl border border-white/10 bg-white/[0.05] p-4"
+            aria-label={`Step ${step + 1} detail`}
+          >
+            <p className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.1em] text-white/50 uppercase">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#8fe0ce]/15 text-[10px] font-bold text-[#a7ead9]">
+                {BRIDGE_STEPS[step]?.number ?? "04"}
+              </span>
+              {detail.label}
             </p>
-            <p className="mt-1 text-[11px] text-white/45">{tile.formula}</p>
+            <p className={`tabular mt-2 text-[1.7rem] leading-none font-semibold tracking-[-0.03em] ${detail.tone}`}>
+              {detail.value}
+            </p>
+            <p className="mt-2 text-[11px] leading-4 text-white/50">{detail.formula}</p>
+            <p className="mt-2 text-xs leading-5 text-white/65">{detail.note}</p>
           </div>
-        ))}
+
+          <ol aria-label="Bridge readout" className="flex flex-col gap-1.5">
+            {insightRows.map((row) => {
+              const active = step === row.step;
+              return (
+                <li key={row.label}>
+                  <button
+                    type="button"
+                    onClick={() => selectStep(row.step)}
+                    aria-pressed={active}
+                    className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors duration-200 ${
+                      active
+                        ? "border-[#8fe0ce]/35 bg-[#8fe0ce]/[0.08]"
+                        : "border-white/10 bg-white/[0.025] hover:border-white/20 hover:bg-white/[0.05]"
+                    }`}
+                  >
+                    <span className="min-w-0 truncate text-[11px] font-medium text-white/60">{row.label}</span>
+                    <span className={`tabular shrink-0 text-xs font-semibold ${row.tone}`}>{row.value}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
       </div>
     </section>
   );
@@ -276,6 +889,7 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
     initialPinned ? workspace.current : null,
   );
   const [status, setStatus] = useState(workspace.status);
+  const [coverage, setCoverage] = useState<TrendCoverage>("all");
   const [categorySlicer, setCategorySlicer] = useState("all");
   const [stateSlicer, setStateSlicer] = useState("all");
   const [baseAnalysis, setBaseAnalysis] = useState<Analysis | null>(null);
@@ -537,13 +1151,27 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
   const showSkeleton = !errorMessage && (workspace.booting || baseLoading);
   const showNoComparison = !errorMessage && !baseLoading && baseAnalysis !== null && !baseComparison;
   const showDashboard = !errorMessage && !baseLoading && Boolean(baseAnalysis && baseComparison);
+  const gmvDelta = baseComparison?.delta_gmv ?? null;
+  const gmvDirection =
+    gmvDelta === null ? null : gmvDelta < 0 ? "fell" : gmvDelta > 0 ? "rose" : "flat";
+  const gmvMagnitude =
+    baseComparison?.delta_pct == null
+      ? null
+      : pct(Math.abs(baseComparison.delta_pct)).replace(/^[+\u2212]/, "");
+  const gmvTone =
+    gmvDirection === "fell"
+      ? "text-[#ffb4a8]"
+      : gmvDirection === "rose"
+        ? "text-[#8fe0ce]"
+        : "text-white";
 
   return (
     <div className="min-h-dvh bg-bg">
+      <DashboardScrollProgress />
       <header className="dashboard-header-surface relative overflow-hidden text-white">
         <DashboardHeaderArt />
 
-        <div className="relative z-10 mx-auto flex w-full max-w-[1560px] flex-col gap-5 px-4 py-5 sm:px-6 lg:px-10 lg:py-7">
+        <div className="relative z-10 mx-auto flex w-full max-w-[1560px] flex-col gap-5 px-4 py-5 sm:px-6 lg:px-10 lg:py-7 xl:pr-[4.75rem]">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="dashboard-enter flex min-w-0 items-start gap-3.5">
               <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#b4efe1] via-[#8fe0ce] to-[#62c2ad] text-sidebar shadow-[0_14px_34px_-16px_rgba(143,224,206,0.9)] ring-1 ring-white/25">
@@ -599,106 +1227,69 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
             </div>
           </div>
 
-          <section
-            aria-label="Shared reporting controls"
-            className="dashboard-controls dashboard-enter rounded-2xl border border-white/10 bg-surface p-3.5 text-ink shadow-float sm:p-4"
-            style={{ animationDelay: "150ms" }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/80 pb-3">
-              <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.14em] text-muted uppercase">
-                <CalendarRange className="h-3.5 w-3.5 text-accent" />
-                Shared reporting period
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  role="status"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-accent/20 bg-accent-soft px-2.5 py-1 text-[11px] font-semibold text-accent-strong"
-                >
-                  {baseLoading ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
+          {baseComparison && gmvDirection ? (
+            <div
+              className="dashboard-enter flex flex-col gap-4 border-t border-white/10 pt-4 lg:flex-row lg:items-end lg:justify-between"
+              style={{ animationDelay: "170ms" }}
+            >
+              <div className="min-w-0">
+                <p className="eyebrow flex items-center gap-2 text-[#8fe0ce]">
+                  <span className="h-px w-4 bg-[#8fe0ce]/50" />
+                  Diagnostic headline
+                </p>
+                <p className="mt-1.5 max-w-3xl font-serif text-[1.35rem] leading-snug text-white/90 sm:text-[1.6rem]">
+                  {gmvDirection === "flat" ? (
+                    "Revenue was flat"
                   ) : (
-                    <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-                  )}
-                  {baseLoading ? "Updating reporting period…" : `Active ${periodText}`}
+                    <>
+                      Revenue {gmvDirection}
+                      {gmvMagnitude ? <span className={`font-semibold ${gmvTone}`}> {gmvMagnitude}</span> : null}
+                    </>
+                  )}{" "}
+                  from {baseComparison.baseline_month} to {baseComparison.current_month}
+                  <span className="text-white/50"> · {signedMoney(baseComparison.delta_gmv)}</span>
+                </p>
+                <p className="mt-1.5 max-w-3xl text-xs leading-5 text-white/55">
+                  Accounting split for the shared period: volume effect {signedMoney(baseComparison.volume_effect)} ·
+                  average-order value {signedMoney(baseComparison.ticket_effect)}. Freight{" "}
+                  {signedMoney(baseComparison.delta_shipping)} is reported separately from merchandise GMV. This is an
+                  accounting identity, not a causal finding.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 lg:justify-end">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[10.5px] text-white/60">
+                  Baseline
+                  <span className="font-semibold text-white/85">{baseComparison.baseline_month}</span>
                 </span>
-                <span className="rounded-full bg-bg px-2.5 py-1 text-[11px] font-semibold text-muted">
-                  {periodIsPinned ? "Custom" : "Latest complete"}
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[10.5px] text-white/60">
+                  Comparison
+                  <span className="font-semibold text-white/85">{baseComparison.current_month}</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={handleLatestPeriod}
-                  disabled={!periodIsPinned || baseLoading || !hasMonthPair}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[11px] font-semibold text-ink transition hover:border-line-strong hover:bg-surface-soft disabled:cursor-default disabled:opacity-40"
-                  title="Reset to the latest two complete months"
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[10.5px] text-white/60">
+                  Status
+                  <span className="font-semibold text-white/85">{status}</span>
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold tracking-[0.08em] uppercase ${
+                    baseComparison.reconciles
+                      ? "border-[#8fe0ce]/30 bg-[#8fe0ce]/10 text-[#a7ead9]"
+                      : "border-[#ffb4a8]/30 bg-[#ffb4a8]/10 text-[#ffd0c7]"
+                  }`}
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Use latest
-                </button>
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      baseComparison.reconciles ? "bg-[#8fe0ce]" : "bg-[#ffb4a8]"
+                    }`}
+                  />
+                  {baseComparison.reconciles ? "Reconciles" : "Does not reconcile"}
+                </span>
               </div>
             </div>
-
-            <div className="grid gap-3 pt-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,0.72fr)] xl:items-end">
-              <HeaderSelect
-                id="dashboard-baseline-month"
-                label="Baseline month"
-                value={selectBaselineValue}
-                onChange={handleBaselineChange}
-                disabled={!monthsSelectable || baseLoading}
-              >
-                {selectBaselineValue === "" ? (
-                  <option value="">{hasMonthPair ? "Select baseline month" : "No complete months"}</option>
-                ) : null}
-                {baselineOptions.map((month) => (
-                  <option key={month} value={month} disabled={month === selectCurrentValue}>
-                    {month}
-                  </option>
-                ))}
-              </HeaderSelect>
-
-              <div className="hidden items-end justify-center pb-2.5 text-muted md:flex">
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </div>
-
-              <HeaderSelect
-                id="dashboard-comparison-month"
-                label="Comparison month"
-                value={selectCurrentValue}
-                onChange={handleCurrentChange}
-                disabled={!monthsSelectable || baseLoading}
-              >
-                {selectCurrentValue === "" ? (
-                  <option value="">{hasMonthPair ? "Select comparison month" : "No complete months"}</option>
-                ) : null}
-                {currentOptions.map((month) => (
-                  <option key={month} value={month} disabled={month === selectBaselineValue}>
-                    {month}
-                  </option>
-                ))}
-              </HeaderSelect>
-
-              <div className="hidden h-10 w-px self-end bg-line xl:block" />
-
-              <div className="md:col-span-3 xl:col-span-1">
-                <HeaderSelect
-                  id="dashboard-order-status"
-                  label="Order status"
-                  value={status}
-                  onChange={setStatus}
-                  disabled={baseLoading || workspace.booting}
-                >
-                  {statusOptions.map((option) => (
-                    <option key={option} value={option}>
-                      {option}
-                    </option>
-                  ))}
-                </HeaderSelect>
-              </div>
-            </div>
-          </section>
+          ) : null}
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-[1560px] flex-col gap-6 px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
+      <main className="mx-auto flex w-full max-w-[1560px] flex-col gap-6 px-4 py-6 sm:px-6 lg:px-10 lg:py-8 xl:pr-[4.75rem]">
         {showSkeleton ? (
           <>
             <p role="status" className="sr-only">
@@ -741,7 +1332,7 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
               <h2 className="text-lg text-ink">No comparison available</h2>
               <p className="mt-1">
                 {baseAnalysis.error ??
-                  "Not enough complete months are available for the current reporting scope. The header controls still reflect the loaded dataset."}
+                  "Not enough complete months are available for the current reporting scope. The shared reporting controls still reflect the loaded dataset."}
               </p>
             </div>
           </section>
@@ -749,20 +1340,45 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
 
         {showDashboard && baseAnalysis && baseComparison ? (
           <>
+            <DashboardAnchorRail sections={DASHBOARD_SECTIONS} />
             <DashboardKpis comparison={baseComparison} months={baseAnalysis.months} />
 
             <DashboardRevenueChart
               months={baseAnalysis.months}
               baselineMonth={baseComparison.baseline_month}
               currentMonth={baseComparison.current_month}
+              coverage={coverage}
               reducedMotion={reducedMotion}
+              displayPanel={
+                <DashboardDisplayPanel
+                  coverage={coverage}
+                  onCoverageChange={setCoverage}
+                  baselineValue={selectBaselineValue}
+                  currentValue={selectCurrentValue}
+                  baselineOptions={baselineOptions}
+                  currentOptions={currentOptions}
+                  onBaselineChange={handleBaselineChange}
+                  onCurrentChange={handleCurrentChange}
+                  status={status}
+                  statusOptions={statusOptions}
+                  onStatusChange={setStatus}
+                  monthsSelectable={monthsSelectable}
+                  hasMonthPair={hasMonthPair}
+                  periodText={periodText}
+                  periodIsPinned={periodIsPinned}
+                  busy={baseLoading}
+                  statusDisabled={baseLoading || workspace.booting}
+                  onUseLatest={handleLatestPeriod}
+                />
+              }
             />
 
-            <section aria-label="Supporting monthly trends" className="flex flex-col gap-4">
-              <div
-                className="dashboard-enter flex flex-wrap items-end justify-between gap-3"
-                style={{ animationDelay: "340ms" }}
-              >
+            <section
+              id="supporting-trends"
+              aria-label="Supporting monthly trends"
+              className="flex scroll-mt-4 flex-col gap-4"
+            >
+              <Reveal className="flex flex-wrap items-end justify-between gap-3">
                 <div>
                   <p className="eyebrow flex items-center gap-2 text-accent">
                     <span className="h-px w-4 bg-accent/50" />
@@ -772,17 +1388,26 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
                     How the period moved
                   </h2>
                 </div>
-                <p className="max-w-xl text-xs leading-5 text-muted">
-                  Orders, average order value and shipping use the same shared reporting period and order status as the
-                  headline KPIs.
-                </p>
-              </div>
+                <div className="flex max-w-xl flex-col gap-2 sm:items-end">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[10px] font-semibold tracking-[0.08em] text-muted uppercase">
+                    <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                    Trend coverage · {coverage === "all" ? "All months" : "Complete"}
+                  </span>
+                  <p className="text-xs leading-5 text-muted sm:text-right">
+                    Orders, average order value and shipping share the reporting period, order status and coverage
+                    selected beside Revenue performance.
+                  </p>
+                </div>
+              </Reveal>
               <div className="grid gap-4 lg:grid-cols-3">
                 <DashboardMetricTrendCard
                   index={0}
                   reducedMotion={reducedMotion}
+                  coverage={coverage}
+                  baselineMonth={baseComparison.baseline_month}
+                  currentMonth={baseComparison.current_month}
                   title="Monthly orders"
-                  hint="Monthly distinct orders for the shared scope. Incomplete calendar months remain visible but are never compared."
+                  hint="Monthly distinct orders for the shared scope. Incomplete calendar months are never compared."
                   months={baseAnalysis.months}
                   dataKey="orders"
                   valueLabel="Orders"
@@ -793,6 +1418,9 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
                 <DashboardMetricTrendCard
                   index={1}
                   reducedMotion={reducedMotion}
+                  coverage={coverage}
+                  baselineMonth={baseComparison.baseline_month}
+                  currentMonth={baseComparison.current_month}
                   title="Monthly AOV"
                   hint="Monthly average order value (GMV ÷ orders) returned by the API for the shared scope."
                   months={baseAnalysis.months}
@@ -805,6 +1433,9 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
                 <DashboardMetricTrendCard
                   index={2}
                   reducedMotion={reducedMotion}
+                  coverage={coverage}
+                  baselineMonth={baseComparison.baseline_month}
+                  currentMonth={baseComparison.current_month}
                   title="Monthly shipping"
                   hint="Monthly freight on the same line items, reported separately from merchandise GMV."
                   months={baseAnalysis.months}
@@ -817,11 +1448,12 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
               </div>
             </section>
 
-            <section aria-label="Contribution analysis" className="flex flex-col gap-4">
-              <div
-                className="dashboard-enter flex flex-wrap items-end justify-between gap-3"
-                style={{ animationDelay: "400ms" }}
-              >
+            <section
+              id="contribution"
+              aria-label="Contribution analysis"
+              className="flex scroll-mt-4 flex-col gap-4"
+            >
+              <Reveal className="flex flex-wrap items-end justify-between gap-3">
                 <div>
                   <p className="eyebrow flex items-center gap-2 text-accent">
                     <span className="h-px w-4 bg-accent/50" />
@@ -835,7 +1467,7 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
                   Category and state slicers are local to their own chart. Selecting a slice asks the API for that
                   slice only, while the shared period and every other visualization stay unchanged.
                 </p>
-              </div>
+              </Reveal>
               <div className="grid gap-4 xl:grid-cols-2">
                 <ContributionSlicerCard
                   index={0}
@@ -880,7 +1512,7 @@ export function DashboardExperience({ cameFromWorkspace }: { cameFromWorkspace: 
               </div>
             </section>
 
-            <ChangeDecomposition comparison={baseComparison} />
+            <ChangeDecomposition comparison={baseComparison} reducedMotion={reducedMotion} />
 
             <footer className="border-t border-line pt-4 text-xs leading-5 text-muted">
               <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between sm:gap-6">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Area,
   AreaChart,
@@ -14,7 +14,13 @@ import {
   YAxis,
 } from "recharts";
 import { AlertTriangle, ChevronDown, Loader2, RotateCcw } from "lucide-react";
-import { topSlicesByCurrent } from "@/lib/revenue/dashboard";
+import {
+  coverageMonths,
+  topSlicesByCurrent,
+  trendCoverageNote,
+  visibleGuideMonths,
+  type TrendCoverage,
+} from "@/lib/revenue/dashboard";
 import {
   money,
   signedMoney,
@@ -22,11 +28,11 @@ import {
   type Slice,
 } from "@/lib/revenue/api";
 import { CHART_COLORS, compactMoneyAxisTick, shortSliceLabel } from "./charts";
+import { Reveal } from "./dashboard-motion";
 import {
   ChartLegend,
   ChartTooltip,
   Panel,
-  SegmentedControl,
   type ChartTooltipItem,
 } from "./ui";
 
@@ -121,25 +127,43 @@ export function DashboardRevenueChart({
   months,
   baselineMonth,
   currentMonth,
+  coverage,
   reducedMotion,
+  displayPanel,
 }: {
   months: Analysis["months"];
   baselineMonth: string;
   currentMonth: string;
+  coverage: TrendCoverage;
   reducedMotion: boolean;
+  displayPanel: ReactNode;
 }) {
-  const [coverage, setCoverage] = useState<"all" | "complete">("all");
   const allData = useMemo(
     () => months.map((month) => ({ month: month.month, gmv: month.gmv, complete: month.complete })),
     [months],
   );
-  const data = coverage === "all" ? allData : allData.filter((point) => point.complete);
+  const data = useMemo(() => coverageMonths(allData, coverage), [allData, coverage]);
   const guides = useMemo(() => [baselineMonth, currentMonth], [baselineMonth, currentMonth]);
+  const guideVisible = useMemo(
+    () => visibleGuideMonths(data, baselineMonth, currentMonth),
+    [data, baselineMonth, currentMonth],
+  );
+  const incompleteMonths = useMemo(
+    () => allData.filter((point) => !point.complete).map((point) => point.month),
+    [allData],
+  );
+  const coverageNote = trendCoverageNote({
+    coverage,
+    totalMonths: allData.length,
+    shownMonths: data.length,
+    incompleteMonths,
+  });
   const HighlightDot = useMemo(() => highlightDot(guides, CHART_COLORS.accent), [guides]);
 
   return (
     <section
-      className="card-surface dashboard-card dashboard-enter flex min-w-0 flex-col gap-5 p-5 sm:p-6"
+      id="revenue-performance"
+      className="card-surface dashboard-card dashboard-enter flex min-w-0 scroll-mt-4 flex-col gap-5 p-5 sm:p-6"
       style={{ animationDelay: "300ms" }}
       aria-label="Revenue performance"
     >
@@ -151,8 +175,8 @@ export function DashboardRevenueChart({
           </p>
           <h2 className="mt-1.5 text-[1.45rem] leading-tight text-ink sm:text-[1.6rem]">Revenue performance</h2>
           <p className="mt-1 max-w-3xl text-[13px] leading-5 text-muted">
-            Monthly merchandise GMV across the shared reporting scope. Incomplete calendar months stay visible in the
-            full history but are never compared.
+            Monthly merchandise GMV across the shared reporting scope. Incomplete calendar months are never used as a
+            comparison month.
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-soft px-2.5 py-1 text-[10px] font-semibold tracking-[0.08em] text-muted uppercase">
@@ -163,67 +187,10 @@ export function DashboardRevenueChart({
 
       <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-stretch">
         <aside
-          aria-label="Revenue chart display controls"
-          className="dashboard-panel flex w-full shrink-0 flex-col gap-4 rounded-xl p-3.5 lg:w-[172px] 2xl:w-[184px]"
+          aria-label="Dashboard display and shared reporting controls"
+          className="dashboard-panel flex w-full shrink-0 flex-col gap-3.5 rounded-xl p-3.5 lg:w-[204px] xl:w-[216px]"
         >
-          <div>
-            <p className="eyebrow text-muted">Display</p>
-            <div
-              role="group"
-              aria-label="Revenue chart month coverage"
-              className="mt-2 flex flex-col gap-1.5"
-            >
-              {(
-                [
-                  { value: "all", label: "All months" },
-                  { value: "complete", label: "Complete" },
-                ] as const
-              ).map((option) => {
-                const active = coverage === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setCoverage(option.value)}
-                    className={`inline-flex h-9 items-center justify-between gap-2 rounded-lg border px-2.5 text-left text-[11px] font-semibold transition-all duration-200 ${
-                      active
-                        ? "border-line bg-surface text-ink shadow-[0_1px_2px_rgba(23,33,29,0.08)]"
-                        : "border-transparent text-muted hover:bg-surface/70 hover:text-ink"
-                    }`}
-                  >
-                    {option.label}
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full bg-accent transition-all duration-200 ${
-                        active ? "scale-100 opacity-100" : "scale-0 opacity-0"
-                      }`}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div>
-            <p className="eyebrow text-muted">Shared period</p>
-            <div className="mt-2 flex flex-col gap-1.5 text-xs leading-5 text-muted">
-              <span className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full" style={{ background: CHART_COLORS.sand }} />
-                Baseline <span className="font-semibold text-ink">{baselineMonth}</span>
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full" style={{ background: CHART_COLORS.accent }} />
-                Comparison <span className="font-semibold text-ink">{currentMonth}</span>
-              </span>
-            </div>
-            <p className="mt-2 text-xs leading-5 text-muted">
-              Both months are marked with vertical guides on the shared history.
-            </p>
-          </div>
-
-          <p className="mt-auto rounded-lg border border-line/70 bg-surface px-2.5 py-2 text-[11px] leading-4 text-muted">
-            Chart-only display control. The reporting period and KPI cards are unchanged.
-          </p>
+          {displayPanel}
         </aside>
 
         <div className="min-w-0 flex-1">
@@ -231,8 +198,8 @@ export function DashboardRevenueChart({
             <ChartLegend
               items={[
                 { label: "Merchandise GMV", color: CHART_COLORS.accent },
-                { label: `Baseline ${baselineMonth}`, color: CHART_COLORS.sand },
-                { label: `Comparison ${currentMonth}`, color: CHART_COLORS.accent },
+                { label: `Baseline ${baselineMonth}`, color: CHART_COLORS.sand, dimmed: !guideVisible.baseline },
+                { label: `Comparison ${currentMonth}`, color: CHART_COLORS.accent, dimmed: !guideVisible.current },
               ]}
             />
             <span className="rounded-full border border-line bg-surface-soft px-2.5 py-0.5 text-[11px] font-semibold text-muted">
@@ -278,20 +245,24 @@ export function DashboardRevenueChart({
                       animationDuration={140}
                       offset={12}
                     />
-                    <ReferenceLine
-                      x={baselineMonth}
-                      stroke={CHART_COLORS.sand}
-                      strokeDasharray="4 5"
-                      strokeWidth={1.3}
-                      strokeOpacity={0.85}
-                    />
-                    <ReferenceLine
-                      x={currentMonth}
-                      stroke={CHART_COLORS.accent}
-                      strokeDasharray="4 5"
-                      strokeWidth={1.3}
-                      strokeOpacity={0.85}
-                    />
+                    {guideVisible.baseline ? (
+                      <ReferenceLine
+                        x={baselineMonth}
+                        stroke={CHART_COLORS.sand}
+                        strokeDasharray="4 5"
+                        strokeWidth={1.3}
+                        strokeOpacity={0.85}
+                      />
+                    ) : null}
+                    {guideVisible.current ? (
+                      <ReferenceLine
+                        x={currentMonth}
+                        stroke={CHART_COLORS.accent}
+                        strokeDasharray="4 5"
+                        strokeWidth={1.3}
+                        strokeOpacity={0.85}
+                      />
+                    ) : null}
                     <Area
                       type="monotone"
                       dataKey="gmv"
@@ -309,10 +280,8 @@ export function DashboardRevenueChart({
                 </ResponsiveContainer>
               </div>
               <p className="mt-2 text-[11px] leading-5 text-muted">
-                {coverage === "complete"
-                  ? "Showing complete calendar months only. Incomplete months are excluded from this display, not from the underlying analysis."
-                  : "Incomplete calendar months are shown in a lighter history context but are never used as a comparison month."}{" "}
-                Vertical guides mark the shared baseline and comparison months.
+                {coverageNote} Dotted vertical guides mark the shared baseline and comparison months when they fall
+                inside the displayed range.
               </p>
             </>
           ) : (
@@ -341,6 +310,7 @@ export function DashboardMetricTrendCard({
   formatValue,
   yTickFormatter,
   color,
+  coverage,
   baselineMonth,
   currentMonth,
   headlineLabel,
@@ -356,45 +326,38 @@ export function DashboardMetricTrendCard({
   formatValue: (value: number) => string;
   yTickFormatter: (value: number) => string;
   color: string;
-  baselineMonth?: string;
-  currentMonth?: string;
+  coverage: TrendCoverage;
+  baselineMonth: string;
+  currentMonth: string;
   headlineLabel?: string;
   headlineValue?: string;
   reducedMotion: boolean;
   index?: number;
 }) {
-  const [coverage, setCoverage] = useState<"all" | "complete">("all");
   const allData = useMemo(
     () => months.map((month) => ({ month: month.month, value: month[dataKey], complete: month.complete })),
     [months, dataKey],
   );
-  const data = coverage === "all" ? allData : allData.filter((point) => point.complete);
-  const guides = useMemo(
-    () => [baselineMonth, currentMonth].filter((month): month is string => Boolean(month)),
-    [baselineMonth, currentMonth],
+  const data = useMemo(() => coverageMonths(allData, coverage), [allData, coverage]);
+  const guideVisible = useMemo(
+    () => visibleGuideMonths(data, baselineMonth, currentMonth),
+    [data, baselineMonth, currentMonth],
   );
+  const guides = useMemo(() => [baselineMonth, currentMonth], [baselineMonth, currentMonth]);
   const HighlightDot = useMemo(() => highlightDot(guides, color), [guides, color]);
 
   return (
-    <div
-      className="dashboard-enter min-w-0"
-      style={{ animationDelay: `${Math.min(380 + index * 70, 560)}ms` }}
-    >
+    <Reveal className="min-w-0" delay={Math.min(index * 90, 220)}>
       <Panel
         title={title}
         hint={hint}
         className="dashboard-card h-full"
         bodyClassName="flex flex-col gap-3"
         actions={
-          <SegmentedControl
-            ariaLabel={`${title} month coverage`}
-            value={coverage}
-            onChange={setCoverage}
-            options={[
-              { value: "all", label: "All months" },
-              { value: "complete", label: "Complete" },
-            ]}
-          />
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-soft px-2.5 py-1 text-[10px] font-semibold tracking-[0.08em] text-muted uppercase">
+            <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+            Shared coverage
+          </span>
         }
       >
         {data.length ? (
@@ -439,22 +402,22 @@ export function DashboardMetricTrendCard({
                     animationDuration={140}
                     offset={12}
                   />
-                  {baselineMonth ? (
+                  {guideVisible.baseline ? (
                     <ReferenceLine
                       x={baselineMonth}
                       stroke={CHART_COLORS.sand}
-                      strokeDasharray="3 5"
-                      strokeWidth={1}
-                      strokeOpacity={0.55}
+                      strokeDasharray="4 5"
+                      strokeWidth={1.3}
+                      strokeOpacity={0.85}
                     />
                   ) : null}
-                  {currentMonth ? (
+                  {guideVisible.current ? (
                     <ReferenceLine
                       x={currentMonth}
-                      stroke={color}
-                      strokeDasharray="3 5"
-                      strokeWidth={1}
-                      strokeOpacity={0.55}
+                      stroke={CHART_COLORS.accent}
+                      strokeDasharray="4 5"
+                      strokeWidth={1.3}
+                      strokeOpacity={0.85}
                     />
                   ) : null}
                   <Line
@@ -473,9 +436,31 @@ export function DashboardMetricTrendCard({
               </ResponsiveContainer>
             </div>
             <p className="text-[11px] leading-5 text-muted">
-              Showing {data.length} of {allData.length} monthly points. Chart-only coverage control; shared period and
-              KPI cards are unchanged.
+              Showing {data.length} of {allData.length} monthly points ·{" "}
+              {coverage === "complete" ? "complete months only" : "all months"}.
             </p>
+            {guideVisible.baseline || guideVisible.current ? (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-5 text-muted">
+                {guideVisible.baseline ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="inline-block h-0 w-3.5 border-t-[1.5px] border-dashed"
+                      style={{ borderColor: CHART_COLORS.sand }}
+                    />
+                    Baseline {baselineMonth}
+                  </span>
+                ) : null}
+                {guideVisible.current ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="inline-block h-0 w-3.5 border-t-[1.5px] border-dashed"
+                      style={{ borderColor: CHART_COLORS.accent }}
+                    />
+                    Comparison {currentMonth}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </>
         ) : (
           <p className="flex h-52 items-center justify-center rounded-xl border border-dashed border-line-strong bg-surface-soft p-4 text-sm text-muted">
@@ -485,7 +470,7 @@ export function DashboardMetricTrendCard({
           </p>
         )}
       </Panel>
-    </div>
+    </Reveal>
   );
 }
 
@@ -559,10 +544,7 @@ export function ContributionSlicerCard({
   }
 
   return (
-    <div
-      className="dashboard-enter min-w-0"
-      style={{ animationDelay: `${Math.min(440 + index * 70, 620)}ms` }}
-    >
+    <Reveal className="min-w-0" delay={Math.min(index * 110, 220)}>
       <Panel
         title={title}
         hint={hint}
@@ -832,6 +814,6 @@ export function ContributionSlicerCard({
           )}
         </div>
       </Panel>
-    </div>
+    </Reveal>
   );
 }
