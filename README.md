@@ -111,6 +111,10 @@ The page has eight tabs, in this order: **Overview**, **Dashboard**, **Revenue**
 
 The Dashboard is the second tab and does not make a separate request: it renders the current `/api/analyze` response and therefore follows the same global filters. With a comparison it shows five KPIs and two current-month contribution bar charts; the charts show up to the 10 largest API rows by current GMV (alphabetical key on ties) and state how many rows are shown out of the API rows. Without a comparison it shows the API error/no-comparison panel and still renders the monthly trend charts if the API returned monthly rows. A `Refreshing dashboard...` status appears while a filter refresh is loading.
 
+**Dashboard motion and visual presentation.** The Dashboard uses scroll-triggered reveal animations (CSS-driven, `prefers-reduced-motion` respected) so content fades and slides into view as the user scrolls. Visitors with `prefers-reduced-motion: reduce` see all content immediately without animation. The **Accounting Bridge** section animates the symmetric decomposition step-by-step (volume effect → ticket effect → reconciliation check) and only starts when the section scrolls into view. A sticky **section navigation rail** on the right highlights the current Dashboard section (Accounting bridge, Revenue performance, Monthly orders, Monthly AOV, Monthly shipping) and allows direct jumps; on mobile it collapses into the top of the section.
+
+**Global filters panel.** The global filters (baseline month, comparison month, category, state, status) are collapsible — click the chevron to show or hide the panel. The collapsed state persists in `localStorage` so the preference survives reloads. The panel also includes a **Reset** button that restores the default filters (delivered/all/all/auto months).
+
 ### Exports
 
 All exports are downloaded from API endpoints, not generated in the browser.

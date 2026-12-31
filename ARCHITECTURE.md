@@ -51,8 +51,14 @@ Local DATA_DIR (default backend/data/)
 ### Dashboard and Markdown rendering implementation
 
 - **Dashboard (`Dashboard` in `src/routes/index.tsx`):** makes no extra API call. It reads `analysis.months` and `analysis.comparison` already returned by `POST /api/analyze`, so the global filters apply. The four trend charts use `gmv`, `orders`, `aov` and `shipping` from the API; the two contribution charts use `comparison.categories` / `comparison.regions` and display `current` GMV from the API, selecting the top 10 by current GMV. No chart computes or adjusts GMV/orders/AOV itself.
+
+  The Dashboard experience (`src/components/revenue/dashboard-experience.tsx`) adds scroll-triggered reveal animations (via `IntersectionObserver` and CSS, using `src/components/revenue/dashboard-motion.tsx`). The `Reveal` wrapper and `useInView` hook drive fade/slide animations that respect `prefers-reduced-motion: reduce` — when reduced motion is enabled, all content renders immediately without animation. The **Accounting Bridge** section (`ChangeDecomposition` with a stepped animation) plays a one-shot sequence (volume effect → ticket effect → reconciliation) only when the section enters the viewport. A sticky **section navigation rail** (`DashboardAnchorRail`) on the right highlights the current Dashboard section (`accounting-bridge`, `revenue-performance`, `monthly-orders`, `monthly-aov`, `monthly-shipping`) and allows direct jumps; on mobile the rail collapses into the section header.
+
 - **Markdown parser (`src/lib/revenue/markdown.ts`):** dependency-free normalizer/parser for the analyst report subset. `normalizeMarkdown` converts CRLF/CR to LF, removes backslash escapes before Markdown punctuation and trims. `parseMarkdown` produces heading blocks (ATX `#` through `######`, plus bold-only lines treated as level-2 headings), paragraphs (joining wrapped lines), unordered lists (`-`, `*`, `+`, bullet character) and ordered lists (`1.`/`1)`). It drops horizontal rules and parses inline `**strong**`, `*emphasis*` and `` `code` ``. It does not implement Markdown tables, links, images, HTML or fenced code blocks.
+
 - **Markdown renderer (`src/components/markdown-report.tsx`):** maps blocks to React elements (`h3`/`h4`/`h5` for headings to preserve page hierarchy, `p`, `ul`/`ol`, inline elements). It never uses raw HTML injection. Both AI-generated and rule-based answer strings are passed through this renderer by the AI analyst tab.
+
+- **Global filters panel:** the filter controls above the tabs are collapsible (`Collapsible` from Radix UI). The open/closed state is stored in `localStorage` (`global-filters-open`) and persists across sessions. The panel includes a **Reset** button that restores the default filters (delivered/all/all/auto months).
 
 ## Import flow
 

@@ -100,7 +100,12 @@ The API returns `volume_effect`, `ticket_effect` and `reconciles` (`abs(volume +
 ## Dashboard and Markdown rendering
 
 - **Dashboard** is the second tab and makes no extra API request: it consumes the same `/api/analyze` response as every other view. With a comparison it shows five KPIs (GMV, GMV change, orders, AOV, separate shipping), four monthly trend line charts (GMV, orders, AOV, shipping) and two horizontal current-month GMV bar charts. `topSlicesByCurrent` sorts a copy of the API rows by `current` descending (key ascending on ties) and takes up to 10; chart values remain the API's `current` values. Without a comparison it still shows trend charts and a no-comparison panel. A `Refreshing dashboard...` status shows while filter refreshes load.
+
+  The Dashboard experience (`dashboard-experience.tsx`) adds scroll-triggered reveal animations via `dashboard-motion.tsx` (`Reveal` wrapper and `useInView` hook). Animations are CSS-driven and respect `prefers-reduced-motion: reduce` — when reduced motion is enabled, all content renders immediately without animation. The **Accounting Bridge** (`ChangeDecomposition`) animates the symmetric decomposition step-by-step (volume effect → ticket effect → reconciliation check) and only starts when the section enters the viewport. A sticky **section navigation rail** (`DashboardAnchorRail`) on the right highlights the current Dashboard section (Accounting bridge, Revenue performance, Monthly orders, Monthly AOV, Monthly shipping) and allows direct jumps; on mobile it collapses into the section header.
+
 - **Markdown report rendering** is a small dependency-free parser (`markdown.ts`) plus React renderer (`markdown-report.tsx`). It normalizes CRLF and backslash-escaped Markdown punctuation, parses headings (ATX `#`-`######` and bold-only lines as level-2 headings), paragraphs, unordered/ordered lists and inline bold/emphasis/code; it drops horizontal rules and never injects raw HTML. It maps headings into `h3`/`h4`/`h5` to preserve page hierarchy. It deliberately does not implement Markdown tables, links, images, code fences or raw HTML, and supports only the report subset the model is asked to produce.
+
+- **Collapsible Global Filters.** The global filters panel above the tabs can be collapsed or expanded with a chevron button. The open/closed state is stored in `localStorage` (`global-filters-open`) and persists across sessions. A **Reset** button restores the default filters (delivered/all/all/auto months).
 
 ## AI analyst choices worth remembering
 
